@@ -731,9 +731,9 @@ function buildSec1(seed32, point65) {
 }
 
 async function newMasqueKeyPair() {
-    const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-    const spki = new Uint8Array(await crypto.subtle.exportKey("spki", kp.publicKey)); // 91B PKIX
-    const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);                  // d = 32B base64url
+    const kp = /** @type {CryptoKeyPair} */ (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]));
+    const spki = new Uint8Array(/** @type {ArrayBuffer} */ (await crypto.subtle.exportKey("spki", kp.publicKey))); // 91B PKIX
+    const jwk = /** @type {{ d: string }} */ (await crypto.subtle.exportKey("jwk", kp.privateKey));                  // d = 32B base64url
     const seed = b64url(jwk.d);
     const point65 = spki.slice(spki.length - 65);                                     // 04 || X || Y
     return { sec1B64: b64(buildSec1(seed, point65)), spkiB64: b64(spki) };
@@ -1718,7 +1718,7 @@ function explicitPortOf(entry) {
         if (first === -1 || first !== last || first <= 0) return 0;
         return normalizePort(text.slice(first + 1));
     }
-    if (entry && typeof entry === "object") return normalizePort(entry.port);
+    if (entry && typeof entry === "object") return normalizePort(/** @type {{port?: unknown}} */ (entry).port);
     return 0;
 }
 
@@ -1770,7 +1770,7 @@ function normalizeIpv6s(value) {
  */
 function pickRemoteEndpoints(data) {
     if (!isPlainObject(data)) return null;
-    const picked = {};
+    const picked = /** @type {Record<string, {ips: unknown[], ports: unknown[], ipv6s?: unknown[]}>} */ ({});
     let count = 0;
     for (const key of Object.keys(data)) {
         if (!IPS_JSON_KEY_RE.test(key)) continue;
@@ -1778,7 +1778,7 @@ function pickRemoteEndpoints(data) {
         if (!isPlainObject(block)) continue;
         if (!Array.isArray(block.ips) || block.ips.length === 0) continue;
         if (!Array.isArray(block.ports) || block.ports.length === 0) continue;
-        const item = { ips: block.ips.slice() };
+        const item = /** @type {{ips: unknown[], ports: unknown[], ipv6s?: unknown[]}} */ ({ ips: block.ips.slice() });
         const ipv6s = normalizeIpv6s(block.ipv6s);
         if (ipv6s) item.ipv6s = ipv6s;
         item.ports = block.ports.slice();
@@ -1801,7 +1801,7 @@ function pickRemoteEndpoints(data) {
  * @returns {Promise<Record<string, {ips: unknown[], ports: unknown[]}>|null>} 合法远程配置块，或 null
  */
 async function fetchRemoteEndpoints(env, ua = "") {
-    const headers = {};
+    const headers = /** @type {Record<string, string>} */ ({});
     if (typeof ua === "string" && ua) headers["User-Agent"] = ua;
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -1857,7 +1857,7 @@ async function resolveEndpoints(env, ua = "") {
  * 该协议没有单独配置块时，MASQUE 系列再回落到老的共享键 MASQUE（向下兼容）。
  * @param {string} protocol 协议标签（PROTOCOL_*）
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取的合并结果）
- * @returns {{ips?: unknown[], ports?: unknown[]}|null} 端点配置块，缺失时 null
+ * @returns {{ips?: unknown[], ports?: unknown[], ipv6s?: unknown[]}|null} 端点配置块，缺失时 null
  */
 function endpointConfig(protocol, endpoints = CFG.endpoints) {
     const all = isPlainObject(endpoints) ? endpoints : {};
@@ -2182,7 +2182,7 @@ function expandEndpointEntries(rawIps, rawPorts, fallback, { ipv6 = false } = {}
             continue;
         }
         for (const port of ports) {
-            list.push(parseEndpoint({ ip: resolvedIp, port }, fallback.port, fallback));
+            list.push(parseEndpoint({ ip: resolvedIp, port: /** @type {string|number} */ (port) }, fallback.port, fallback));
         }
     }
     return list;
@@ -2391,7 +2391,7 @@ function GetAmneziaWG(dev, endpoint, name = PROTOCOL_AWG) {
  * 生成一个 MASQUE 节点（network 决定 quic → H3 / h2 → H2）。
  *
  * @param {object} dev MASQUE 设备记录（KV warp:masque:v1，含 publicKey）
- * @param {string|{ip?: string, port?: number|string}|null} [endpoint]
+ * @param {string|{ip?: string, port?: number|string}|null|undefined} endpoint
  *        连接端点："ip" / "ip:port" / {ip, port}；省略时用 dev.serverV4 || 162.159.198.2，
  *        端口缺失/非法时回退 CFG.masquePort || 443（不再取 dev.ports[0]）。
  * @param {string} name 节点名
@@ -3115,7 +3115,7 @@ function pickVpnGateTlsBlock(blocks) {
  */
 function parseOpenVpnProfile(text) {
     const lines = String(text === null || text === undefined ? "" : text).replace(/\r/g, "").split("\n");
-    const blocks = {};
+    const blocks = /** @type {Record<string, string[]>} */ ({});
     for (const tag of VPNGATE_INLINE_TAGS) blocks[tag] = [];
 
     let openTag = "";
@@ -3471,14 +3471,14 @@ function buildVpnGatePool(csvText) {
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
-    if (!node || typeof node !== "object") return false;
-    if (typeof node.name !== "string" || !node.name) return false;
+    if (!node || typeof node !== "object") return false; const rec = /** @type {Record<string, any>} */ (node); // 仅类型层面收窄为可索引对象，运行时判定不变
+    if (typeof rec.name !== "string" || !rec.name) return false;
     // 当前展示命名（带空格）或旧版纯代码命名（迁移兼容），两者都不匹配才丢弃
-    if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
-    if (typeof node.host !== "string" || !node.host) return false;
-    if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
+    if (!VPNGATE_NAME_RE.test(rec.name) && !VPNGATE_LEGACY_NAME_RE.test(rec.name)) return false;
+    if (typeof rec.host !== "string" || !rec.host) return false;
+    if (!Number.isInteger(rec.port) || rec.port < PORT_MIN || rec.port > PORT_MAX) return false;
     for (const field of ["ca", "cert", "key"]) {
-        if (typeof node[field] !== "string" || !node[field]) return false;
+        if (typeof rec[field] !== "string" || !rec[field]) return false;
     }
     return true;
 }
@@ -3717,7 +3717,7 @@ function summarizeVpnGateNodeStats(nodes) {
         if (ma.rank !== mb.rank) return ma.rank < mb.rank ? -1 : 1;
         return a < b ? -1 : a > b ? 1 : 0;
     });
-    const stats = {};
+    const stats = /** @type {Record<string, number>} */ ({});
     for (const group of ordered) {
         stats[group] = counts.get(group);
     }
