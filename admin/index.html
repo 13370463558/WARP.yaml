@@ -659,18 +659,10 @@
         <!-- CM 代理池 -->
         <div class="chain-pane" id="chain-pane-cm" hidden>
             <div class="chain-cm-bar">
-                <label class="chain-field chain-field-inline" for="chain-cm-protocol">
-                    <span>代理协议</span>
-                    <select id="chain-cm-protocol">
-                        <option value="socks5">SOCKS5</option>
-                        <option value="http">HTTP</option>
-                        <option value="https">HTTPS</option>
-                    </select>
-                </label>
                 <label class="chain-field chain-field-inline" for="chain-cm-region">
                     <span>地区</span>
                     <select id="chain-cm-region" disabled>
-                        <option value="">加载后可选</option>
+                        <option value="">请选择地区</option>
                     </select>
                 </label>
                 <button class="btn" id="btn-chain-cm-load" type="button">
@@ -681,8 +673,8 @@
                     <span>仅显示可用</span>
                 </label>
             </div>
-            <p class="chain-cm-summary" id="chain-cm-summary">CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。</p>
-            <p class="chain-cm-status" id="chain-cm-status">选择协议后自动加载并验证所选地区</p>
+            <p class="chain-cm-summary" id="chain-cm-summary">CM 池自动汇总 SOCKS5 / HTTP / HTTPS 三种协议；选择地区后自动验证该地区的代理。</p>
+            <p class="chain-cm-status" id="chain-cm-status">加载后请先在上方选择地区</p>
             <div class="chain-cm-list" id="chain-cm-list"></div>
         </div>
     </div>

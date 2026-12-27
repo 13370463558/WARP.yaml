@@ -106,7 +106,8 @@
 `socks5` / `http` 节点（HTTPS 代理写成 `http` + `tls: true` + `skip-cert-verify: true`，**跳过证书校验**），
 统一带 `dialer-proxy: "🚀 节点选择"`（先经 WARP 再走落地代理），并按添加顺序排进「🏠 落地选择」分组。
 
-- 每个代理添加前都会实时验证：经代理 CONNECT `www.iplocate.io:443` 并查询出口 IP，验证不通过不允许写入；
+- 自定义代理添加前会实时验证：经代理 CONNECT `www.iplocate.io:443` 并查询出口 IP，验证不通过不允许写入；
+  CM 代理池条目在面板里已逐条验证通过后才可点击添加，后端写入时不再重复验证；
 - 节点名全局唯一：不得与已有链式节点重名，也不得撞上 WARP 节点名（`AmneziaWG-N` / `MASQUE_H2-N` / `MASQUE_H3-N`）、
   VPN Gate 落地节点名（`*-住宅-N` / `*-机房-N`）或 mihomo 保留名（`🚀 节点选择` 等）；
 - 同一 `协议 + 地址 + 端口 + 用户名` 的代理只允许保存一次；
@@ -362,16 +363,21 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   取出口 IP / 国家 / 城市，超时 12 秒；HTTPS 代理连接显式 `insecure: true` **跳过证书校验**
   （`acceptCertificate` 本来也不校验证书链）。返回 `{success, ip, country, countryCode, city, responseTime, error}`，
   失败同样 HTTP 200（`success: false` + 可读 `error`），只有请求体非法才返回 400 `{ok:false, error}`。
-- **添加**：`POST /api/chain` 先做命名 / 去重检查，再执行一次代理验证（失败返回
-  `400 {ok:false, code:"CHECK_FAILED", ...}`），通过后在 isolate 级互斥队列里重读 KV、定名并写入。
+- **添加**：`POST /api/chain` 先做命名 / 去重检查；`source:"custom"` 的自定义代理会再执行一次代理验证
+  （失败返回 `400 {ok:false, code:"CHECK_FAILED", ...}`），`source:"cm"` 的 CM 代理池条目在面板里
+  已验证过，不再重复验证；随后在 isolate 级互斥队列里重读 KV、定名并写入。
   自定义名称与现有节点重名、撞 WARP 节点名形态、撞 VPN Gate 节点名形态或 mihomo 保留名一律
   `409 {ok:false, code:"NAME_CONFLICT"}`；同 `protocol + host + port + username` 返回
   `409 {ok:false, code:"DUPLICATE_PROXY"}`。
-- **CM 代理池**：前端并发拉取 `EDT-Pages/Proxy-List` 的 socks5 / http / https 列表
-  （原始 GitHub raw + 3 个镜像并发抢占，`Promise.any` 取先成功者并中止其余）。真实列表有数百到上千条，
-  因此解析后**按地区聚合**（地区键取 `country_cn`，缺失回退 `country` / 未知地区），顶部显示
-  「共 N 个代理 · M 个地区」并提供地区下拉框（默认选中数量最多的地区）；只对当前地区的条目并发调用
-  `/api/check` 验证（并发 6）并只渲染该地区，切换地区会自动丢弃旧结果并验证新地区；添加时
+- **CM 代理池**：前端自动并发拉取 `EDT-Pages/Proxy-List` 的 socks5 / http / https 三种列表
+  （每个列表都是原始 GitHub raw + 3 个镜像并发抢占，`Promise.any` 取先成功者并中止其余），
+  合并去重后统一按地区聚合（不让用户选协议；某一种列表失败时用其余列表继续，并在汇总里提示）。
+  真实列表有数百到上千条，地区键取 `country_cn`，缺失回退 `country` / 未知地区；顶部显示
+  「共 N 个代理 · M 个地区」，地区下拉框首项固定是「请选择地区」占位项（默认不预选、不自动验证），
+  其余选项按大洲（亚洲 / 欧洲 / 北美洲 / …）用 `optgroup` 分组；选择地区后只对该地区条目并发调用
+  `/api/check` 验证（并发 6），明细里展示每个代理的协议（SOCKS5 / HTTP / HTTPS）与脱敏地址，
+  切换地区会自动丢弃旧结果并验证新地区；勾选「仅显示可用」时未通过的条目用 hidden 隐藏，
+  验证过程中测出的可用项会立即出现，无需反复勾选。添加时
   `baseName = "<国旗> <中文国名>-<协议大写>"`（如 `🇺🇸 美国-HTTP`），
   后端自动编号 `<baseName>-<序号>`：扫描所有链式节点里该前缀的最大序号 +1，无则从 -1 开始，空洞不复用。
 - **渲染**：链式节点块（`socks5` → `type: socks5`；`http` → `type: http`；`https` → `type: http` +
@@ -395,7 +401,7 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | GET | `/api/keys` | 是 | 导出完整凭证（**唯一含私钥的接口**） |
 | POST | `/api/check` | 是 | 验证链式代理可用性：请求 `{protocol, host, port, username?, password?}`，返回 `{success, ip, country, countryCode, city, responseTime, error}`（失败也 200，请求体非法 400） |
 | GET | `/api/chain` | 是 | 列出全部链式落地节点：`{ok:true, nodes:[...]}` |
-| POST | `/api/chain` | 是 | 添加链式落地节点：自定义 `{source:"custom", name, protocol, host, port, username?, password?}`；CM 代理池 `{source:"cm", baseName, protocol, host, port, username?, password?}`（自动编号）；成功 `{ok:true, node}`，冲突 409（`NAME_CONFLICT` / `DUPLICATE_PROXY`），验证失败 400（`CHECK_FAILED`） |
+| POST | `/api/chain` | 是 | 添加链式落地节点：自定义 `{source:"custom", name, protocol, host, port, username?, password?}`（添加前执行代理验证）；CM 代理池 `{source:"cm", baseName, protocol, host, port, username?, password?}`（自动编号，不再重复验证）；成功 `{ok:true, node}`，冲突 409（`NAME_CONFLICT` / `DUPLICATE_PROXY`），自定义验证失败 400（`CHECK_FAILED`） |
 | DELETE | `/api/chain?id=<id>` | 是 | 删除指定链式落地节点：成功 `{ok:true}`，不存在 404 |
 | GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），其余 UA 返回 mihomo YAML；来源 IP 为 IPv6（优先 `CF-Connecting-IP`，缺失回退 `X-Forwarded-For` 首项 / `X-Real-IP` 判定）时追加各协议 `ipv6s` 补充节点，否则保持原 IPv4 输出不变 |
 | GET | `/stats` | 否 | 公开统计（免鉴权、不读 KV）：实时拉取 `ips.json`（透传访问者请求的 `User-Agent`，请求未带 UA 时不主动设置）后返回 JSON，示例 `{"ok":true,"AmneziaWG":60,"MASQUE_H2":14,"MASQUE_H3":28,"total":102}` —— `AmneziaWG` / `MASQUE_H2` / `MASQUE_H3` 为各协议节点数（字段名即协议原名），`total` 为合计（`application/json; charset=utf-8`、`Cache-Control: no-store`）；`/api/stats` 为同义别名，只接受 GET / HEAD（HEAD 同头无正文），其它方法 405 |
@@ -479,9 +485,10 @@ Cloudflare 最终一致机制决定，通常很快）。
    在 Concord 修复前请用 mihomo 内核客户端（Clash Verge Rev / Clash Party / FlClash ≤ 0.9.5）。
    另外内核最低版本要求为 **v1.19.25**（`type: openvpn` 自该版本引入，低版本会拒绝整份配置），
    建议 **≥ v1.19.29**。
-10. **链式代理验证依赖 `www.iplocate.io` 与 Cloudflare TCP sockets**。`/api/check` 与添加前校验都要经代理
-    CONNECT `www.iplocate.io:443` 后查询出口信息，并依赖 Worker 的 `cloudflare:sockets` 能力
-    （`connect()`）；目标站点不可达、被限流、代理不支持 CONNECT / 认证失败 / 超时（12 秒）都会判定为不可用。
+10. **链式代理验证依赖 `www.iplocate.io` 与 Cloudflare TCP sockets**。`/api/check` 与自定义代理的添加前校验
+    都要经代理 CONNECT `www.iplocate.io:443` 后查询出口信息，并依赖 Worker 的 `cloudflare:sockets` 能力
+    （`connect()`）；CM 代理池条目在面板里验证通过后添加时，后端不再重复校验；目标站点不可达、被限流、
+    代理不支持 CONNECT / 认证失败 / 超时（12 秒）都会判定为不可用。
     `wrangler.toml` 的 `compatibility_date = 2024-11-06` 已支持该模块，本地 Node 环境无法直接运行。
 11. **链式代理的凭据保存在 KV**。`chain:nodes:v1` 里的代理地址、用户名与密码为明文（面板不展示密码明文，
     但 `GET /api/chain` 仅限已鉴权管理员访问）；请保管好 `ADMIN` 密码。CM 代理池列表来自第三方仓库

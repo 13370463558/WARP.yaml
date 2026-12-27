@@ -36,7 +36,7 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
  *   POST /api/check           验证一个链式代理（socks5 / http / https）的出口 IP 与可用性
  *   GET  /api/chain           列出全部链式落地节点
- *   POST /api/chain           添加链式落地节点（先验证代理，通过后写入 KV）
+ *   POST /api/chain           添加链式落地节点（自定义代理先验证再写入 KV；CM 代理池条目已验证，直接写入）
  *   DELETE /api/chain?id=...  删除指定 id 的链式落地节点
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
@@ -5764,7 +5764,8 @@ async function handleChainList(env) {
 
 /**
  * POST /api/chain：添加一个链式落地节点。
- * 顺序：校验字段 → 轻量查重（不发网络）→ 代理可用性验证 → 互斥区重读 KV / 定名 / 查重 / 写入。
+ * 顺序：校验字段 → 轻量查重（不发网络）→ 自定义代理做可用性验证（CM 代理池条目已在面板验证过，不重复验证）
+ * → 互斥区重读 KV / 定名 / 查重 / 写入。
  * @param {object} env Worker 环境
  * @param {Request} request 原始请求
  * @returns {Promise<Response>}
@@ -5797,14 +5798,16 @@ async function handleChainAdd(env, request) {
         return json({ ok: false, code: "NAME_CONFLICT", error: "baseName 展开后的名称与保留命名规则冲突" }, 409);
     }
 
-    // 添加前必须验证通过
-    const check = await checkChainProxy(proxy);
-    if (!check.success) {
-        return json({
-            ok: false,
-            code: "CHECK_FAILED",
-            error: `代理验证未通过：${check.error || "未知原因"}`,
-        }, 400);
+    // 自定义代理添加前必须验证通过；CM 代理池条目在面板里已逐条验证，添加时不再重复验证
+    if (isCustom) {
+        const check = await checkChainProxy(proxy);
+        if (!check.success) {
+            return json({
+                ok: false,
+                code: "CHECK_FAILED",
+                error: `代理验证未通过：${check.error || "未知原因"}`,
+            }, 400);
+        }
     }
 
     // 临界区：重读 KV → 定名 / 查重 → 写入（同一 isolate 内串行，避免并发重名或覆盖）

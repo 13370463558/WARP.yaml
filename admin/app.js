@@ -53,11 +53,11 @@
             verifying: false,
             verifyToken: 0,
             submitting: false,
-            cmProtocol: "socks5",
             cmToken: 0,
             cmLoading: false,
             cmEntries: [],
             cmEls: [],
+            cmEmptyEl: null,
             cmAdding: {},
             cmOnlyUsable: false,
             cmRegions: [],
@@ -1925,11 +1925,24 @@
        旧版后端没有 /api/check、/api/chain，隐藏状态下不发起任何链式请求。 */
     var CHAIN_MIN_BUILD = 20261227160310;
 
-    /* CM 代理池三个列表（第三方源，走 fetchWithAutoMirror 多源抢占拉取） */
+    /* CM 代理池三个列表（第三方源，走 fetchWithAutoMirror 多源抢占拉取）
+       前端自动汇总三种协议，不再让用户选协议 */
     var CHAIN_CM_LISTS = {
         socks5: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/socks5.json",
         http: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/http.json",
         https: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/https.json"
+    };
+    var CHAIN_CM_PROTOCOLS = ["socks5", "http", "https"];
+    /* 地区选项按大洲分组；键为上游条目的 continent 字段（缺失归为 OTHER） */
+    var CHAIN_CM_CONTINENTS = {
+        AS: { name: "亚洲", emoji: "🌏", order: 1 },
+        EU: { name: "欧洲", emoji: "🌍", order: 2 },
+        NA: { name: "北美洲", emoji: "🌎", order: 3 },
+        SA: { name: "南美洲", emoji: "🌎", order: 4 },
+        AF: { name: "非洲", emoji: "🌍", order: 5 },
+        OC: { name: "大洋洲", emoji: "🌏", order: 6 },
+        AN: { name: "南极洲", emoji: "❄️", order: 7 },
+        OTHER: { name: "其他", emoji: "🌍", order: 8 }
     };
     var RAW_GITHUB_PREFIX = "https://raw.githubusercontent.com";
     var RAW_MIRROR_DOMAINS = [
@@ -1980,7 +1993,6 @@
             btnCheckText: $("btn-chain-check-text"),
             btnSubmit: $("btn-chain-submit"),
             checkResult: $("chain-check-result"),
-            cmProtocol: $("chain-cm-protocol"),
             cmRegion: $("chain-cm-region"),
             cmSummary: $("chain-cm-summary"),
             cmLoad: $("btn-chain-cm-load"),
@@ -2524,15 +2536,16 @@
         // 清空 CM 池临时状态：下次打开弹窗切到 CM 标签时重新拉取并验证，避免残留「验证中…」
         state.chain.cmEntries = [];
         state.chain.cmEls = [];
+        state.chain.cmEmptyEl = null;
         state.chain.cmAdding = {};
         state.chain.cmRegions = [];
         state.chain.cmRegion = "";
         renderCmRegionOptions([]);
         if (chainEl.cmList) chainEl.cmList.textContent = "";
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。";
+            chainEl.cmSummary.textContent = "CM 池自动汇总 SOCKS5 / HTTP / HTTPS 三种协议；选择地区后自动验证该地区的代理。";
         }
-        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "选择协议后自动加载并验证所选地区";
+        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载后请先在上方选择地区";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
         if (chainEl.modalBackdrop) {
             chainEl.modalBackdrop.classList.remove("is-open");
@@ -2803,6 +2816,8 @@
         var countryEmoji = typeof item.country_emoji === "string" ? item.country_emoji : "";
         // 地区键：优先 country_cn，缺失回退 country，再回退「未知地区」；emoji 仅用于展示
         var regionName = countryCn.trim() || country.trim() || "未知地区";
+        var continent = typeof item.continent === "string" ? item.continent.trim().toUpperCase() : "";
+        var continentCn = typeof item.continent_cn === "string" ? item.continent_cn.trim() : "";
         return {
             index: index,
             protocol: parsed.protocol,
@@ -2818,8 +2833,28 @@
             city: typeof item.city === "string" ? item.city : "",
             regionKey: regionName,
             regionEmoji: countryEmoji.trim(),
+            continent: cmNormalizeContinent(continent, continentCn),
             status: { state: "pending" }
         };
+    }
+
+    /** 大洲码归一：上游 continent 不在已知表里时，按 continent_cn 中文名反查，最后归入 OTHER。 */
+    function cmNormalizeContinent(code, nameCn) {
+        var key = String(code || "").trim().toUpperCase();
+        if (Object.prototype.hasOwnProperty.call(CHAIN_CM_CONTINENTS, key)) return key;
+        var cn = String(nameCn || "").trim();
+        if (cn) {
+            for (var c in CHAIN_CM_CONTINENTS) {
+                if (Object.prototype.hasOwnProperty.call(CHAIN_CM_CONTINENTS, c) && CHAIN_CM_CONTINENTS[c].name === cn) return c;
+            }
+        }
+        return "OTHER";
+    }
+
+    function cmContinentMeta(code) {
+        var key = String(code || "").trim().toUpperCase();
+        if (Object.prototype.hasOwnProperty.call(CHAIN_CM_CONTINENTS, key)) return CHAIN_CM_CONTINENTS[key];
+        return CHAIN_CM_CONTINENTS.OTHER;
     }
 
     function cmEntryCountryText(entry) {
@@ -2874,7 +2909,7 @@
             if (!entry) continue;
             var key = entry.regionKey || "未知地区";
             if (!Object.prototype.hasOwnProperty.call(map, key)) {
-                map[key] = { key: key, label: key, emoji: entry.regionEmoji || "", count: 0 };
+                map[key] = { key: key, label: key, emoji: entry.regionEmoji || "", count: 0, continent: entry.continent || "OTHER" };
                 list.push(map[key]);
             }
             map[key].count += 1;
@@ -2895,35 +2930,60 @@
         return prefix + region.label + "（" + region.count + " 个）";
     }
 
-    /** 重建地区下拉选项；无地区时禁用并显示占位项。 */
-    function renderCmRegionOptions(regions) {
+    /** 重建地区下拉选项：首项固定为提醒选择的占位项，其余选项按大洲 optgroup 分组。 */
+    function renderCmRegionOptions(regions, placeholderText) {
         if (!chainEl.cmRegion) return;
         chainEl.cmRegion.textContent = "";
+        var placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = placeholderText || ((regions && regions.length) ? "请选择地区" : "暂无地区");
+        chainEl.cmRegion.appendChild(placeholder);
         if (!regions || !regions.length) {
-            var placeholder = document.createElement("option");
-            placeholder.value = "";
-            placeholder.textContent = "暂无地区";
-            chainEl.cmRegion.appendChild(placeholder);
+            chainEl.cmRegion.value = "";
             chainEl.cmRegion.disabled = true;
             return;
         }
+        // 按大洲归组：组顺序固定（亚洲 → 欧洲 → 北美洲 → …），组内保持地区原有排序（数量降序）
+        var groupMap = {};
+        var groupCodes = [];
         for (var i = 0; i < regions.length; i += 1) {
-            var option = document.createElement("option");
-            option.value = regions[i].key;
-            option.textContent = cmRegionLabel(regions[i]);
-            chainEl.cmRegion.appendChild(option);
+            var code = cmNormalizeContinent(regions[i].continent, "");
+            if (!groupMap[code]) {
+                groupMap[code] = [];
+                groupCodes.push(code);
+            }
+            groupMap[code].push(regions[i]);
+        }
+        groupCodes.sort(function (a, b) { return cmContinentMeta(a).order - cmContinentMeta(b).order; });
+        for (var g = 0; g < groupCodes.length; g += 1) {
+            var meta = cmContinentMeta(groupCodes[g]);
+            var group = document.createElement("optgroup");
+            group.label = meta.emoji + " " + meta.name;
+            var groupRegions = groupMap[groupCodes[g]];
+            for (var j = 0; j < groupRegions.length; j += 1) {
+                var option = document.createElement("option");
+                option.value = groupRegions[j].key;
+                option.textContent = cmRegionLabel(groupRegions[j]);
+                group.appendChild(option);
+            }
+            chainEl.cmRegion.appendChild(group);
         }
         chainEl.cmRegion.disabled = false;
+        chainEl.cmRegion.value = "";
     }
 
-    /** 顶部汇总：共 N 个代理 · M 个地区（并说明按地区验证）。 */
-    function updateCmSummary(total, regionCount) {
+    /** 顶部汇总：共 N 个代理 · M 个地区（说明已汇总三种协议、选择地区后验证）。 */
+    function updateCmSummary(total, regionCount, failedProtocols) {
         if (!chainEl.cmSummary) return;
         if (!total) {
             chainEl.cmSummary.textContent = "共 0 个代理 · 0 个地区";
             return;
         }
-        chainEl.cmSummary.textContent = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 按地区验证（切换地区自动重新验证）";
+        var text = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 已汇总 SOCKS5 / HTTP / HTTPS，选择地区后自动验证";
+        if (failedProtocols && failedProtocols.length) {
+            text += "（" + failedProtocols.join(" / ") + " 列表加载失败）";
+        }
+        chainEl.cmSummary.textContent = text;
     }
 
     function updateCmStatus(done, total, okCount) {
@@ -2966,7 +3026,7 @@
         }
     }
 
-    function updateCmItem(entry) {
+    function updateCmItem(entry, skipHint) {
         if (!entry || typeof entry.index !== "number") return;
         var refs = state.chain.cmEls[entry.index];
         if (!refs) return;
@@ -2993,12 +3053,58 @@
             refs.status.setAttribute("title", title);
         }
         updateCmButton(entry, refs);
+        // 「仅显示可用」只用 hidden 隐藏（保留条目 DOM），验证中测出可用即可立即显示
+        refs.root.hidden = !!state.chain.cmOnlyUsable && status.state !== "ok";
+        if (!skipHint) syncCmListEmptyHint();
+    }
+
+    /** 维护「当前地区列表没有可见项」时的提示，不重建条目 DOM。 */
+    function syncCmListEmptyHint() {
+        if (!chainEl.cmList || !state.chain.cmRegion) return;
+        var els = state.chain.cmEls || {};
+        var keys = Object.keys(els);
+        var visible = 0;
+        for (var i = 0; i < keys.length; i += 1) {
+            var refs = els[keys[i]];
+            if (refs && refs.root && !refs.root.hidden) {
+                visible += 1;
+                break;
+            }
+        }
+        var hint = state.chain.cmEmptyEl;
+        if (hint && hint.parentNode !== chainEl.cmList) hint = null;
+        if (visible > 0) {
+            if (hint && hint.parentNode) hint.parentNode.removeChild(hint);
+            state.chain.cmEmptyEl = null;
+            return;
+        }
+        if (!hint) {
+            hint = document.createElement("p");
+            hint.className = "chain-cm-empty";
+            state.chain.cmEmptyEl = hint;
+            chainEl.cmList.appendChild(hint);
+        }
+        var pending = 0;
+        var entries = cmRegionEntries(state.chain.cmRegion);
+        for (var j = 0; j < entries.length; j += 1) {
+            var st = entries[j].status || { state: "pending" };
+            if (st.state === "pending" || st.state === "testing") {
+                pending += 1;
+                break;
+            }
+        }
+        if (state.chain.cmOnlyUsable) {
+            hint.textContent = pending ? "正在验证该地区的代理，暂无可用代理…" : "该地区还没有验证为可用的代理";
+        } else {
+            hint.textContent = "该地区暂无可展示的代理";
+        }
     }
 
     function renderCmList() {
         if (!chainEl.cmList) return;
         chainEl.cmList.textContent = "";
         state.chain.cmEls = [];
+        state.chain.cmEmptyEl = null;
         var allEntries = state.chain.cmEntries || [];
         if (!allEntries.length) {
             var empty = document.createElement("p");
@@ -3007,11 +3113,18 @@
             chainEl.cmList.appendChild(empty);
             return;
         }
-        // 只渲染当前选中地区的代理（避免上千行 DOM）；未选地区时按全部兜底（正常不会出现）
+        // 只渲染当前选中地区的代理（避免上千行 DOM）；未选地区时只显示提示
         var regionKey = state.chain.cmRegion;
+        if (!regionKey) {
+            var pick = document.createElement("p");
+            pick.className = "chain-cm-empty";
+            pick.textContent = "请先在上方选择地区，选择后会自动验证该地区的代理";
+            chainEl.cmList.appendChild(pick);
+            return;
+        }
         var entries = [];
         for (var r = 0; r < allEntries.length; r += 1) {
-            if (!regionKey || allEntries[r].regionKey === regionKey) entries.push(allEntries[r]);
+            if (allEntries[r].regionKey === regionKey) entries.push(allEntries[r]);
         }
         if (!entries.length) {
             var noRegion = document.createElement("p");
@@ -3020,12 +3133,8 @@
             chainEl.cmList.appendChild(noRegion);
             return;
         }
-        var shown = 0;
         for (var i = 0; i < entries.length; i += 1) {
             var entry = entries[i];
-            var status = entry.status || { state: "pending" };
-            if (state.chain.cmOnlyUsable && status.state !== "ok") continue;
-            shown += 1;
             var item = document.createElement("div");
             item.className = "chain-cm-item";
 
@@ -3042,6 +3151,10 @@
             country.className = "chain-cm-country";
             country.textContent = cmEntryCountryText(entry);
             title.appendChild(country);
+            var protoChip = document.createElement("span");
+            protoChip.className = "chip is-accent";
+            protoChip.textContent = String(entry.protocol || "").toUpperCase();
+            title.appendChild(protoChip);
             var st = document.createElement("span");
             st.className = "chain-cm-state";
             title.appendChild(st);
@@ -3064,91 +3177,93 @@
 
             state.chain.cmEls[entry.index] = { root: item, status: st, btn: btn };
             chainEl.cmList.appendChild(item);
-            updateCmItem(entry);
+            updateCmItem(entry, true);
         }
-        if (!shown) {
-            var none = document.createElement("p");
-            none.className = "chain-cm-empty";
-            none.textContent = state.chain.cmOnlyUsable ? "该地区还没有验证为可用的代理" : "该地区暂无可展示的代理";
-            chainEl.cmList.appendChild(none);
-        }
+        syncCmListEmptyHint();
     }
 
-    /** 加载并全量验证当前选中的 CM 代理池列表（token 丢弃过期结果）。 */
+    /** 加载 CM 代理池（自动汇总 socks5 / http / https 三个列表），不自动选地区，等用户选择。 */
     async function loadCmProxyList() {
         if (!state.chain.enabled) return;
-        var protocol = chainEl.cmProtocol ? String(chainEl.cmProtocol.value || "").toLowerCase() : "socks5";
-        if (protocol !== "socks5" && protocol !== "http" && protocol !== "https") protocol = "socks5";
-        state.chain.cmProtocol = protocol;
         var token = state.chain.cmToken + 1;
         state.chain.cmToken = token;
         state.chain.cmLoading = true;
         state.chain.cmEntries = [];
         state.chain.cmEls = [];
+        state.chain.cmEmptyEl = null;
         state.chain.cmAdding = {};
         state.chain.cmRegions = [];
         state.chain.cmRegion = "";
-        renderCmRegionOptions([]);
+        renderCmRegionOptions([], "加载中…");
         if (chainEl.cmList) chainEl.cmList.textContent = "";
+        renderCmList();
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。";
+            chainEl.cmSummary.textContent = "CM 池正在汇总 SOCKS5 / HTTP / HTTPS 列表；选择地区后自动验证该地区的代理。";
         }
-        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在加载 " + protocol.toUpperCase() + " 列表…";
+        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在加载 CM 代理池（SOCKS5 / HTTP / HTTPS）…";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = true;
-        var url = CHAIN_CM_LISTS[protocol];
-        var text = null;
-        var loadErr = "";
-        try {
-            text = await fetchWithAutoMirror(url, "CM " + protocol.toUpperCase() + " 列表");
-        } catch (e) {
-            loadErr = chainErrText(e);
-        }
+        var results = await Promise.all(CHAIN_CM_PROTOCOLS.map(function (protocol) {
+            return fetchWithAutoMirror(CHAIN_CM_LISTS[protocol], "CM " + protocol.toUpperCase() + " 列表").then(function (text) {
+                return { protocol: protocol, text: text, error: "" };
+            }, function (err) {
+                return { protocol: protocol, text: null, error: chainErrText(err) };
+            });
+        }));
         if (token !== state.chain.cmToken) return;
-        if (loadErr) {
-            state.chain.cmLoading = false;
-            if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
-            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载失败：" + loadErr;
-            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "加载失败，暂无代理数据";
-            renderCmList();
-            toast("CM 代理池加载失败", "err");
-            log("CM 代理池加载失败：" + loadErr, "err");
-            return;
-        }
-        var list = null;
-        try {
-            list = JSON.parse(text);
-        } catch (e) {
-            list = null;
-        }
-        if (!Array.isArray(list)) {
-            state.chain.cmLoading = false;
-            if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
-            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "列表格式非法（不是 JSON 数组）";
-            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "列表格式非法，暂无代理数据";
-            renderCmList();
-            toast("CM 代理池列表格式非法", "err");
-            return;
-        }
         var entries = [];
-        for (var i = 0; i < list.length; i += 1) {
-            var parsed = parseCmProxyEntry(list[i], protocol, entries.length);
-            if (parsed) entries.push(parsed);
+        var seen = {};
+        var failed = [];
+        for (var r = 0; r < results.length; r += 1) {
+            var result = results[r];
+            var list = null;
+            if (!result.error) {
+                try {
+                    list = JSON.parse(result.text);
+                } catch (e) {
+                    list = null;
+                }
+            }
+            if (!Array.isArray(list)) {
+                failed.push(result.protocol.toUpperCase());
+                continue;
+            }
+            for (var i = 0; i < list.length; i += 1) {
+                var parsed = parseCmProxyEntry(list[i], result.protocol, entries.length);
+                if (!parsed) continue;
+                var key = chainProxyKeyOf(parsed);
+                if (seen[key]) continue;
+                seen[key] = true;
+                entries.push(parsed);
+            }
         }
-        state.chain.cmEntries = entries;
         state.chain.cmLoading = false;
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
+        if (failed.length === CHAIN_CM_PROTOCOLS.length) {
+            // 三个协议列表全部失败 / 格式非法
+            renderCmRegionOptions([], "加载失败");
+            state.chain.cmRegions = [];
+            renderCmList();
+            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "加载失败，暂无代理数据";
+            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载失败：SOCKS5 / HTTP / HTTPS 列表均不可用";
+            toast("CM 代理池加载失败", "err");
+            log("CM 代理池加载失败：三个协议列表均不可用", "err");
+            return;
+        }
+        state.chain.cmEntries = entries;
         var regions = buildCmRegions(entries);
         state.chain.cmRegions = regions;
-        renderCmRegionOptions(regions);
-        updateCmSummary(entries.length, regions.length);
+        renderCmRegionOptions(regions, regions.length ? "请选择地区" : "暂无地区");
+        updateCmSummary(entries.length, regions.length, failed);
         if (!entries.length) {
             state.chain.cmRegion = "";
             if (chainEl.cmStatus) chainEl.cmStatus.textContent = "列表为空或没有可解析的代理";
             renderCmList();
             return;
         }
-        // 默认选中按数量降序第一的地区（同数量按名称稳定排序），并立即自动验证该地区
-        await verifyCmRegion(token, regions[0].key);
+        if (chainEl.cmRegion) chainEl.cmRegion.value = "";
+        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "请在上方选择地区，选择后自动验证该地区的代理";
+        if (failed.length) log("CM 代理池部分列表加载失败：" + failed.join("、"), "err");
+        renderCmList();
     }
 
     /**
@@ -3232,7 +3347,7 @@
         if (token !== state.chain.cmToken) return;
         updateCmStatus(total, total, okCount);
         renderCmList();
-        log("CM 代理池验证完成：" + state.chain.cmProtocol.toUpperCase() + " · " + (state.chain.cmRegion || "未知地区")
+        log("CM 代理池验证完成：" + (state.chain.cmRegion || "未知地区")
             + " 可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "info");
     }
 
@@ -3339,17 +3454,6 @@
         if (chainEl.btnCheck) chainEl.btnCheck.addEventListener("click", runSafely(onChainVerify));
         if (chainEl.btnSubmit) chainEl.btnSubmit.addEventListener("click", runSafely(onChainSubmit));
 
-        if (chainEl.cmProtocol) {
-            chainEl.cmProtocol.addEventListener("change", function () {
-                // 切换协议：令牌 +1 立即丢弃旧协议的验证结果，再加载新列表
-                state.chain.cmToken += 1;
-                state.chain.cmEntries = [];
-                state.chain.cmEls = [];
-                state.chain.cmAdding = {};
-                state.chain.cmLoading = false;
-                loadCmProxyList();
-            });
-        }
         if (chainEl.cmLoad) {
             chainEl.cmLoad.addEventListener("click", runSafely(function () { return loadCmProxyList(); }));
         }
@@ -3357,10 +3461,20 @@
             chainEl.cmRegion.addEventListener("change", function () {
                 if (!state.chain.enabled || state.chain.cmLoading) return;
                 var key = String(chainEl.cmRegion.value || "");
-                if (!key) return;
                 // 切换地区：令牌 +1 丢弃旧地区在途验证结果，立即自动验证新地区
                 state.chain.cmToken += 1;
                 var token = state.chain.cmToken;
+                if (!key) {
+                    // 回到「请选择地区」占位项：停止验证并清空列表
+                    state.chain.cmRegion = "";
+                    var entries = state.chain.cmEntries || [];
+                    for (var i = 0; i < entries.length; i += 1) {
+                        if (entries[i] && entries[i].status && entries[i].status.state === "testing") entries[i].status = { state: "pending" };
+                    }
+                    renderCmList();
+                    if (chainEl.cmStatus) chainEl.cmStatus.textContent = "请在上方选择地区，选择后自动验证该地区的代理";
+                    return;
+                }
                 if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在验证所选地区…";
                 runSafely(function () { return verifyCmRegion(token, key); })();
             });
