@@ -37,7 +37,32 @@
         logs: [],
         running: false,      // 初始化流程是否运行中
         activeStep: null,    // 当前步骤 id（wg / masque）
-        redirected: false    // 已触发过会话失效跳转，避免重复跳转
+        redirected: false,   // 已触发过会话失效跳转，避免重复跳转
+        // 链式管理（/version 构建号达标后才启用，见 enableChainPanel）
+        chain: {
+            enabled: false,
+            version: "",
+            build: 0,
+            nodes: [],
+            statuses: {},
+            itemEls: {},
+            testingAll: false,
+            modalOpen: false,
+            mode: "custom",
+            checkPassed: false,
+            verifying: false,
+            verifyToken: 0,
+            submitting: false,
+            cmProtocol: "socks5",
+            cmToken: 0,
+            cmLoading: false,
+            cmEntries: [],
+            cmEls: [],
+            cmAdding: {},
+            cmOnlyUsable: false,
+            cmRegions: [],
+            cmRegion: ""
+        }
     };
 
     /* ------------------------------ DOM 引用 ------------------------------ */
@@ -705,7 +730,13 @@
                 if (!res || !res.ok) return null;
                 return res.json().catch(function () { return null; });
             }).then(function (body) {
+                var versionText = body && typeof body.Version === "string" ? body.Version : "";
                 showVersion(body ? shortVersion(body.Version) : "");
+                state.chain.version = versionText;
+                state.chain.build = chainBuildNumber(versionText);
+                // 版本门控：只有后端构建号达标才展示并初始化链式管理；
+                // /version 失败 / 格式非法 / 最后一段非数字时保持隐藏，且不发起任何链式请求。
+                if (state.chain.build >= CHAIN_MIN_BUILD) enableChainPanel();
             }).catch(function () {
                 /* 网络异常 / 链上抛错：回落到兜底版本号 */
                 showVersion(DEFAULT_VERSION);
@@ -1863,6 +1894,7 @@
     function bind() {
         bindModal();
         bindWorkflowModal();
+        bindChain();
 
         el.btnInit.addEventListener("click", runSafely(onInit));
         el.btnResetSub.addEventListener("click", runSafely(resetSub));
@@ -1884,6 +1916,1471 @@
                     else if (action === "copy-priv") copyKey(stage, "priv", btn);
                 });
             })(actions[i]);
+        }
+    }
+
+    /* ------------------------------ 链式管理 ------------------------------ */
+
+    /* 版本门控阈值：/version 的 Version 最后一段数字 >= 该值才展示链式管理。
+       旧版后端没有 /api/check、/api/chain，隐藏状态下不发起任何链式请求。 */
+    var CHAIN_MIN_BUILD = 20261227160310;
+
+    /* CM 代理池三个列表（第三方源，走 fetchWithAutoMirror 多源抢占拉取） */
+    var CHAIN_CM_LISTS = {
+        socks5: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/socks5.json",
+        http: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/http.json",
+        https: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/main/data/https.json"
+    };
+    var RAW_GITHUB_PREFIX = "https://raw.githubusercontent.com";
+    var RAW_MIRROR_DOMAINS = [
+        "https://github.090227.xyz/raw.githubusercontent.com",
+        "https://github.cmliussss.com/raw.githubusercontent.com",
+        "https://github.cmliussss.net/raw.githubusercontent.com"
+    ];
+
+    /* 与后端一致：mihomo 保留名 / WARP 节点名形态 / VPN Gate 节点名形态 */
+    var CHAIN_RESERVED_NAMES = ["🚀 节点选择", "⚡ 自动选择", "🏠 落地选择", "DIRECT", "REJECT", "GLOBAL", "PASS"];
+    var CHAIN_WARP_LABELS = ["AmneziaWG", "MASQUE_H2", "MASQUE_H3"];
+    var CHAIN_WARP_NAME_RE = /^(?:AmneziaWG|MASQUE_H2|MASQUE_H3)(?:-\d+)+$/;
+    var CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
+    /* CM 池条目验证并发度 / 已添加节点一键测试并发度 */
+    var CHAIN_CM_CHECK_WORKERS = 6;
+    var CHAIN_TEST_ALL_WORKERS = 4;
+
+    var chainEl = {};
+    var chainKeydownBound = false;
+
+    /** 缓存链式管理相关 DOM（脚本位于 body 尾部，调用时节点已存在）。 */
+    function cacheChainEls() {
+        chainEl = {
+            panel: $("chain-panel"),
+            summary: $("chain-summary"),
+            list: $("chain-list"),
+            empty: $("chain-empty"),
+            btnAdd: $("btn-chain-add"),
+            btnTestAll: $("btn-chain-test-all"),
+            modalBackdrop: $("chain-modal-backdrop"),
+            modal: $("chain-modal"),
+            modalClose: $("chain-modal-close"),
+            modeCustom: $("chain-mode-custom"),
+            modeCm: $("chain-mode-cm"),
+            paneCustom: $("chain-pane-custom"),
+            paneCm: $("chain-pane-cm"),
+            name: $("chain-name"),
+            nameError: $("chain-name-error"),
+            protocol: $("chain-protocol"),
+            protocolHint: $("chain-protocol-hint"),
+            port: $("chain-port"),
+            host: $("chain-host"),
+            username: $("chain-username"),
+            password: $("chain-password"),
+            passToggle: $("chain-pass-toggle"),
+            formError: $("chain-form-error"),
+            btnCheck: $("btn-chain-check"),
+            btnCheckText: $("btn-chain-check-text"),
+            btnSubmit: $("btn-chain-submit"),
+            checkResult: $("chain-check-result"),
+            cmProtocol: $("chain-cm-protocol"),
+            cmRegion: $("chain-cm-region"),
+            cmSummary: $("chain-cm-summary"),
+            cmLoad: $("btn-chain-cm-load"),
+            cmOnlyUsable: $("chain-cm-only-usable"),
+            cmStatus: $("chain-cm-status"),
+            cmList: $("chain-cm-list")
+        };
+    }
+
+    function chainErrText(err) {
+        if (!err) return "未知错误";
+        return err && err.message ? err.message : String(err);
+    }
+
+    /** 取 Version 最后一段数字；非数字 / 缺失返回 0。 */
+    function chainBuildNumber(raw) {
+        if (typeof raw !== "string") return 0;
+        var parts = raw.split(".");
+        var tail = parts.length ? parts[parts.length - 1] : "";
+        if (!/^\d+$/.test(tail)) return 0;
+        var num = Number(tail);
+        return isFinite(num) ? num : 0;
+    }
+
+    /** 构造小图标节点（与 toast 用法一致，避免 innerHTML）。 */
+    function chainIcon(id) {
+        var svg = document.createElementNS(SVG_NS, "svg");
+        svg.setAttribute("class", "icon");
+        svg.setAttribute("aria-hidden", "true");
+        var use = document.createElementNS(SVG_NS, "use");
+        use.setAttribute("href", "#" + id);
+        svg.appendChild(use);
+        return svg;
+    }
+
+    /** 版本达标后启用面板：移除 hidden 并加载列表（此前不得发任何链式请求）。 */
+    function enableChainPanel() {
+        if (state.chain.enabled) return;
+        state.chain.enabled = true;
+        if (chainEl.panel) chainEl.panel.hidden = false;
+        log("已启用链式管理（后端版本 " + (state.chain.version || "未知") + "）", "info");
+        loadChainList();
+    }
+
+    /* ---------- 已添加节点列表 ---------- */
+
+    function findChainNodeById(id) {
+        for (var i = 0; i < state.chain.nodes.length; i += 1) {
+            if (state.chain.nodes[i] && state.chain.nodes[i].id === id) return state.chain.nodes[i];
+        }
+        return null;
+    }
+
+    function chainAddressText(node) {
+        var host = String(node && node.host ? node.host : "");
+        if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") host = "[" + host + "]";
+        return host + ":" + String(node && node.port ? node.port : "");
+    }
+
+    function chainStatusInfo(node) {
+        var st = node && node.id ? state.chain.statuses[node.id] : null;
+        if (!st) return { state: "idle", text: "未测", cls: "is-muted", full: "尚未测试" };
+        if (st.state === "testing") return { state: "testing", text: "测试中…", cls: "is-warn", full: "正在验证代理可用性" };
+        if (st.state === "ok") {
+            var ms = Number(st.ms) || 0;
+            var full = "可用 · " + ms + " ms" + (st.ip ? " · 出口 IP " + st.ip : "") + (st.country ? " · " + st.country : "");
+            return { state: "ok", text: "可用 · " + ms + " ms", cls: "is-ok", full: full };
+        }
+        var reason = st.error ? String(st.error) : "验证失败";
+        var shortReason = reason.length > 60 ? reason.slice(0, 60) + "…" : reason;
+        return { state: "fail", text: "不可用 · " + shortReason, cls: "is-danger", full: reason };
+    }
+
+    function updateChainItem(node) {
+        var refs = node && node.id ? state.chain.itemEls[node.id] : null;
+        if (!refs) return;
+        var info = chainStatusInfo(node);
+        if (refs.status) {
+            setClass(refs.status, "chip chain-status " + info.cls);
+            refs.status.textContent = info.text;
+            refs.status.setAttribute("title", info.full);
+        }
+        var busy = info.state === "testing";
+        if (refs.btnTest) refs.btnTest.disabled = busy || state.chain.testingAll;
+        if (refs.btnDel) refs.btnDel.disabled = busy;
+    }
+
+    function updateChainSummary(extra) {
+        if (!chainEl.summary) return;
+        var nodes = state.chain.nodes;
+        var total = nodes.length;
+        if (!total) {
+            chainEl.summary.textContent = "尚未添加链式落地节点";
+            return;
+        }
+        var tested = 0;
+        var ok = 0;
+        for (var i = 0; i < total; i += 1) {
+            var st = nodes[i] && nodes[i].id ? state.chain.statuses[nodes[i].id] : null;
+            if (st && (st.state === "ok" || st.state === "fail")) {
+                tested += 1;
+                if (st.state === "ok") ok += 1;
+            }
+        }
+        var text = "已添加 " + total + " 个链式落地节点";
+        if (extra) text += " · " + extra;
+        else if (tested > 0) text += " · 可用 " + ok + "/" + tested;
+        chainEl.summary.textContent = text;
+    }
+
+    function buildChainItem(node) {
+        var item = document.createElement("div");
+        item.className = "chain-item";
+        item.setAttribute("data-chain-id", node.id);
+
+        var main = document.createElement("div");
+        main.className = "chain-item-main";
+
+        var title = document.createElement("div");
+        title.className = "chain-item-title";
+        var name = document.createElement("span");
+        name.className = "chain-name";
+        name.textContent = node.name;
+        title.appendChild(name);
+        var proto = document.createElement("span");
+        proto.className = "chip is-accent";
+        proto.textContent = String(node.protocol || "").toUpperCase();
+        title.appendChild(proto);
+        var source = document.createElement("span");
+        source.className = "chip is-muted";
+        source.textContent = node.source === "cm" ? "CM代理池" : "自定义";
+        title.appendChild(source);
+        main.appendChild(title);
+
+        var meta = document.createElement("div");
+        meta.className = "chain-item-meta";
+        var addr = document.createElement("code");
+        addr.className = "chain-addr";
+        addr.textContent = chainAddressText(node);
+        meta.appendChild(addr);
+
+        var status = document.createElement("span");
+        status.className = "chip chain-status is-muted";
+        meta.appendChild(status);
+        main.appendChild(meta);
+        item.appendChild(main);
+
+        var actions = document.createElement("div");
+        actions.className = "chain-item-actions";
+
+        var btnTest = document.createElement("button");
+        btnTest.type = "button";
+        btnTest.className = "mini-btn";
+        btnTest.appendChild(chainIcon("i-refresh"));
+        var btnTestText = document.createElement("span");
+        btnTestText.textContent = "测试";
+        btnTest.appendChild(btnTestText);
+        btnTest.addEventListener("click", runSafely(function () { return testChainNode(node, true); }));
+        actions.appendChild(btnTest);
+
+        var btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "mini-btn chain-del";
+        btnDel.appendChild(chainIcon("i-trash"));
+        var btnDelText = document.createElement("span");
+        btnDelText.textContent = "删除";
+        btnDel.appendChild(btnDelText);
+        btnDel.addEventListener("click", runSafely(function () { return deleteChainNode(node); }));
+        actions.appendChild(btnDel);
+
+        item.appendChild(actions);
+        state.chain.itemEls[node.id] = { root: item, status: status, btnTest: btnTest, btnDel: btnDel };
+        updateChainItem(node);
+        return item;
+    }
+
+    function renderChainList() {
+        if (!chainEl.list) return;
+        chainEl.list.textContent = "";
+        state.chain.itemEls = {};
+        var nodes = Array.isArray(state.chain.nodes) ? state.chain.nodes : [];
+        if (!nodes.length) {
+            if (chainEl.empty) chainEl.empty.hidden = false;
+            updateChainSummary();
+            return;
+        }
+        if (chainEl.empty) chainEl.empty.hidden = true;
+        for (var i = 0; i < nodes.length; i += 1) {
+            var node = nodes[i];
+            if (!node || !node.id) continue;
+            chainEl.list.appendChild(buildChainItem(node));
+        }
+        updateChainSummary();
+    }
+
+    /** 读取链式节点列表（仅 enabled 后调用）。 */
+    async function loadChainList() {
+        if (!state.chain.enabled) return;
+        var r;
+        try {
+            r = await api("/api/chain");
+        } catch (e) {
+            log("读取链式节点失败：" + chainErrText(e), "err");
+            renderChainList();
+            return;
+        }
+        if (!r.ok || !r.body || r.body.ok !== true || !Array.isArray(r.body.nodes)) {
+            log("读取链式节点失败：" + errOf(r), "err");
+            renderChainList();
+            return;
+        }
+        state.chain.nodes = r.body.nodes;
+        var alive = {};
+        for (var i = 0; i < state.chain.nodes.length; i += 1) {
+            var node = state.chain.nodes[i];
+            if (node && node.id) alive[node.id] = true;
+        }
+        var nextStatuses = {};
+        for (var id in state.chain.statuses) {
+            if (Object.prototype.hasOwnProperty.call(state.chain.statuses, id) && alive[id]) {
+                nextStatuses[id] = state.chain.statuses[id];
+            }
+        }
+        state.chain.statuses = nextStatuses;
+        renderChainList();
+    }
+
+    /** 对单个已保存节点调用 /api/check 并更新状态；notify=true 时弹 toast。 */
+    async function testChainNode(node, notify) {
+        if (!node || !state.chain.enabled) return false;
+        state.chain.statuses[node.id] = { state: "testing", ms: 0, error: "" };
+        updateChainItem(node);
+        var ok = false;
+        try {
+            var r = await api("/api/check", {
+                method: "POST",
+                body: {
+                    protocol: node.protocol,
+                    host: node.host,
+                    port: node.port,
+                    username: node.username || "",
+                    password: node.password || ""
+                }
+            });
+            if (r.ok && r.body && r.body.success === true) {
+                state.chain.statuses[node.id] = {
+                    state: "ok",
+                    ms: Number(r.body.responseTime) || 0,
+                    error: "",
+                    ip: r.body.ip || "",
+                    country: r.body.country || ""
+                };
+                ok = true;
+            } else {
+                var err = r.body && r.body.error ? r.body.error : errOf(r);
+                state.chain.statuses[node.id] = { state: "fail", ms: 0, error: err };
+            }
+        } catch (e) {
+            state.chain.statuses[node.id] = { state: "fail", ms: 0, error: chainErrText(e) };
+        }
+        if (findChainNodeById(node.id)) {
+            updateChainItem(node);
+            if (!state.chain.testingAll) updateChainSummary();
+        }
+        if (notify) toast(ok ? "「" + node.name + "」可用" : "「" + node.name + "」不可用", ok ? "ok" : "err");
+        return ok;
+    }
+
+    /** 一键测试全部已添加节点（并发 ≤ 4）。 */
+    async function testAllChainNodes() {
+        if (!state.chain.enabled || state.chain.testingAll) return;
+        var nodes = state.chain.nodes.slice();
+        if (!nodes.length) {
+            toast("还没有可测试的链式节点", "info");
+            return;
+        }
+        state.chain.testingAll = true;
+        if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = true;
+        for (var j = 0; j < nodes.length; j += 1) updateChainItem(nodes[j]);
+        var index = 0;
+        var done = 0;
+        var okCount = 0;
+        var total = nodes.length;
+        var workers = [];
+        async function worker() {
+            while (index < nodes.length) {
+                var node = nodes[index];
+                index += 1;
+                var ok = await testChainNode(node, false);
+                done += 1;
+                if (ok) okCount += 1;
+                updateChainSummary("已测 " + done + "/" + total + " · 可用 " + okCount);
+            }
+        }
+        try {
+            var workerCount = Math.min(CHAIN_TEST_ALL_WORKERS, total);
+            for (var w = 0; w < workerCount; w += 1) workers.push(worker());
+            await Promise.all(workers);
+        } finally {
+            state.chain.testingAll = false;
+            if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = false;
+            renderChainList();
+            updateChainSummary("可用 " + okCount + "/" + total);
+        }
+        log("链式节点一键测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
+        toast("测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
+    }
+
+    async function deleteChainNode(node) {
+        if (!state.chain.enabled || !node) return;
+        var confirmed = false;
+        try {
+            confirmed = await openConfirm({
+                kicker: "Delete Chain Proxy",
+                title: "删除链式落地节点",
+                desc: "将从订阅中移除「" + node.name + "」，并同步更新「🏠 落地选择」分组。",
+                icon: "i-trash",
+                cancelText: "取消",
+                confirmText: "删除",
+                confirmClass: "btn-danger-solid"
+            });
+        } catch (e) {
+            confirmed = false;
+        }
+        if (!confirmed) return;
+        var r;
+        try {
+            r = await api("/api/chain?id=" + encodeURIComponent(node.id), { method: "DELETE" });
+        } catch (e) {
+            toast("删除失败：" + chainErrText(e), "err");
+            log("删除链式节点失败：" + chainErrText(e), "err");
+            return;
+        }
+        if (!r.ok || !r.body || r.body.ok !== true) {
+            var msg = r.body && r.body.error ? r.body.error : errOf(r);
+            toast("删除失败：" + msg, "err");
+            log("删除链式节点失败：" + msg, "err");
+            return;
+        }
+        delete state.chain.statuses[node.id];
+        log("已删除链式节点「" + node.name + "」", "ok");
+        toast("已删除「" + node.name + "」", "ok");
+        await loadChainList();
+    }
+
+    /* ---------- 校验 / 提示工具（表单） ---------- */
+
+    /** 节点名形态 / 重名检查（与后端一致的规则）；返回错误文案或空串。 */
+    function chainNameErrorText(name) {
+        var text = String(name || "").trim();
+        if (!text) return "";
+        for (var i = 0; i < CHAIN_RESERVED_NAMES.length; i += 1) {
+            if (text === CHAIN_RESERVED_NAMES[i]) return "该名称是 mihomo 保留名，不能使用";
+        }
+        for (var j = 0; j < CHAIN_WARP_LABELS.length; j += 1) {
+            if (text === CHAIN_WARP_LABELS[j]) return "该名称与 WARP 节点命名冲突";
+        }
+        if (CHAIN_WARP_NAME_RE.test(text)) return "该名称与 WARP 节点命名冲突（<协议>-<序号> 形态）";
+        if (CHAIN_VPNGATE_NAME_RE.test(text)) return "该名称与 VPN Gate 节点命名冲突（-住宅-序号 / -机房-序号 结尾）";
+        for (var k = 0; k < state.chain.nodes.length; k += 1) {
+            var node = state.chain.nodes[k];
+            if (node && node.name === text) return "已存在同名链式节点";
+        }
+        return "";
+    }
+
+    function chainHostLooksValid(host) {
+        if (!host || host.length > 253) return false;
+        return /^[A-Za-z0-9._:\-]+$/.test(host);
+    }
+
+    /** 校验自定义表单里的代理字段（不含名称）；返回 {error, payload}。 */
+    function collectCustomProxy() {
+        var protocol = chainEl.protocol ? String(chainEl.protocol.value || "").toLowerCase() : "";
+        if (protocol !== "socks5" && protocol !== "http" && protocol !== "https") return { error: "请选择代理协议" };
+        var host = chainEl.host ? chainEl.host.value.trim() : "";
+        if (host.charAt(0) === "[" && host.charAt(host.length - 1) === "]") host = host.slice(1, -1).trim();
+        if (!chainHostLooksValid(host)) return { error: "请填写合法的代理服务器地址" };
+        var portText = chainEl.port ? chainEl.port.value.trim() : "";
+        if (!/^\d{1,5}$/.test(portText)) return { error: "端口必须是 1–65535 的整数" };
+        var port = Number(portText);
+        if (!isFinite(port) || port < 1 || port > 65535) return { error: "端口必须是 1–65535 的整数" };
+        var username = chainEl.username ? chainEl.username.value.trim() : "";
+        var password = chainEl.password ? chainEl.password.value : "";
+        if ((username.length > 0) !== (password.length > 0)) return { error: "用户名与密码必须同时填写或同时留空" };
+        if (username.length > 255 || password.length > 255) return { error: "用户名或密码过长" };
+        return {
+            error: "",
+            payload: { protocol: protocol, host: host, port: port, username: username, password: password }
+        };
+    }
+
+    function chainSetFormError(msg) {
+        if (!chainEl.formError) return;
+        if (msg) {
+            chainEl.formError.textContent = String(msg);
+            chainEl.formError.hidden = false;
+        } else {
+            chainEl.formError.textContent = "";
+            chainEl.formError.hidden = true;
+        }
+    }
+
+    function chainSetCheckResult(res) {
+        if (!chainEl.checkResult) return;
+        if (!res) {
+            chainEl.checkResult.hidden = true;
+            chainEl.checkResult.textContent = "";
+            setClass(chainEl.checkResult, "chain-check-result");
+            return;
+        }
+        chainEl.checkResult.hidden = false;
+        chainEl.checkResult.textContent = res.text || "";
+        var cls = "chain-check-result";
+        if (res.state === "ok") cls += " is-ok";
+        else if (res.state === "fail") cls += " is-fail";
+        else cls += " is-wait";
+        setClass(chainEl.checkResult, cls);
+    }
+
+    function chainUpdateNameError() {
+        if (!chainEl.nameError) return;
+        var name = chainEl.name ? chainEl.name.value.trim() : "";
+        var err = name ? chainNameErrorText(name) : "";
+        if (err) {
+            chainEl.nameError.textContent = err;
+            chainEl.nameError.hidden = false;
+        } else {
+            chainEl.nameError.textContent = "";
+            chainEl.nameError.hidden = true;
+        }
+    }
+
+    function chainUpdateProtocolHint() {
+        if (!chainEl.protocolHint) return;
+        var protocol = chainEl.protocol ? String(chainEl.protocol.value || "").toLowerCase() : "";
+        chainEl.protocolHint.hidden = protocol !== "https";
+    }
+
+    /** 用户名与密码是否只填了一个（前端即时提示与禁用「可用性验证」）。 */
+    function chainCredentialsMismatch() {
+        var username = chainEl.username ? chainEl.username.value.trim() : "";
+        var password = chainEl.password ? chainEl.password.value : "";
+        return (username.length > 0) !== (password.length > 0);
+    }
+
+    function chainUpdateCheckButton() {
+        if (chainEl.btnSubmit) {
+            var name = chainEl.name ? chainEl.name.value.trim() : "";
+            var nameError = chainNameErrorText(name);
+            var canSubmit = state.chain.checkPassed && !state.chain.submitting && !!name && !nameError;
+            chainEl.btnSubmit.disabled = !canSubmit;
+            chainEl.btnSubmit.textContent = state.chain.submitting ? "添加中…" : "添加";
+        }
+        if (chainEl.btnCheck) {
+            chainEl.btnCheck.disabled = state.chain.verifying || state.chain.submitting || chainCredentialsMismatch();
+        }
+        if (chainEl.btnCheckText) chainEl.btnCheckText.textContent = state.chain.verifying ? "验证中…" : "可用性验证";
+    }
+
+    /** 任意表单字段变化：作废进行中的验证结果并禁用「添加」。 */
+    function onChainFormInput() {
+        state.chain.verifyToken += 1;
+        state.chain.verifying = false;
+        state.chain.checkPassed = false;
+        chainSetCheckResult(null);
+        chainSetFormError(chainCredentialsMismatch() ? "用户名与密码必须同时填写或同时留空" : "");
+        chainUpdateProtocolHint();
+        chainUpdateNameError();
+        chainUpdateCheckButton();
+    }
+
+    /* ---------- 弹窗开关 / 模式切换 ---------- */
+
+    function resetChainCustomForm() {
+        if (chainEl.name) chainEl.name.value = "";
+        if (chainEl.protocol) chainEl.protocol.value = "socks5";
+        if (chainEl.port) chainEl.port.value = "";
+        if (chainEl.host) chainEl.host.value = "";
+        if (chainEl.username) chainEl.username.value = "";
+        if (chainEl.password) {
+            chainEl.password.value = "";
+            chainEl.password.type = "password";
+        }
+        if (chainEl.passToggle) chainEl.passToggle.textContent = "显示";
+        state.chain.checkPassed = false;
+        state.chain.verifying = false;
+        state.chain.submitting = false;
+        state.chain.verifyToken += 1;
+        chainSetFormError("");
+        chainSetCheckResult(null);
+        chainUpdateProtocolHint();
+        chainUpdateNameError();
+        chainUpdateCheckButton();
+    }
+
+    function setChainMode(mode) {
+        var next = mode === "cm" ? "cm" : "custom";
+        state.chain.mode = next;
+        if (chainEl.modeCustom && chainEl.modeCm) {
+            chainEl.modeCustom.classList.toggle("is-active", next === "custom");
+            chainEl.modeCm.classList.toggle("is-active", next === "cm");
+            chainEl.modeCustom.setAttribute("aria-selected", next === "custom" ? "true" : "false");
+            chainEl.modeCm.setAttribute("aria-selected", next === "cm" ? "true" : "false");
+        }
+        if (chainEl.paneCustom) chainEl.paneCustom.hidden = next !== "custom";
+        if (chainEl.paneCm) chainEl.paneCm.hidden = next !== "cm";
+        if (next === "cm" && state.chain.enabled && !state.chain.cmEntries.length && !state.chain.cmLoading) {
+            loadCmProxyList();
+        }
+    }
+
+    function openChainModal() {
+        if (!state.chain.enabled) return;
+        cacheChainEls();
+        resetChainCustomForm();
+        setChainMode("custom");
+        if (chainEl.cmOnlyUsable) chainEl.cmOnlyUsable.checked = !!state.chain.cmOnlyUsable;
+        state.chain.modalOpen = true;
+        if (chainEl.modalBackdrop) {
+            chainEl.modalBackdrop.hidden = false;
+            void chainEl.modalBackdrop.offsetWidth;
+            chainEl.modalBackdrop.classList.add("is-open");
+        }
+        document.body.classList.add("modal-open");
+        window.setTimeout(function () {
+            if (chainEl.name && typeof chainEl.name.focus === "function") {
+                try { chainEl.name.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+            }
+        }, 60);
+    }
+
+    function closeChainModal() {
+        if (!state.chain.modalOpen) return;
+        state.chain.modalOpen = false;
+        // 丢弃进行中的验证（自定义 / CM 池），防止关闭后旧结果回写界面
+        state.chain.verifyToken += 1;
+        state.chain.cmToken += 1;
+        state.chain.verifying = false;
+        state.chain.cmLoading = false;
+        // 清空 CM 池临时状态：下次打开弹窗切到 CM 标签时重新拉取并验证，避免残留「验证中…」
+        state.chain.cmEntries = [];
+        state.chain.cmEls = [];
+        state.chain.cmAdding = {};
+        state.chain.cmRegions = [];
+        state.chain.cmRegion = "";
+        renderCmRegionOptions([]);
+        if (chainEl.cmList) chainEl.cmList.textContent = "";
+        if (chainEl.cmSummary) {
+            chainEl.cmSummary.textContent = "CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。";
+        }
+        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "选择协议后自动加载并验证所选地区";
+        if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
+        if (chainEl.modalBackdrop) {
+            chainEl.modalBackdrop.classList.remove("is-open");
+            window.setTimeout(function () {
+                if (!state.chain.modalOpen && chainEl.modalBackdrop) chainEl.modalBackdrop.hidden = true;
+                // 关闭后把焦点还给「添加链式落地代理」按钮，便于键盘用户继续操作
+                if (!state.chain.modalOpen && chainEl.btnAdd && document.contains(chainEl.btnAdd)) {
+                    try { chainEl.btnAdd.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+                }
+            }, 180);
+        }
+        document.body.classList.remove("modal-open");
+    }
+
+    /* ---------- 自定义代理：验证 / 添加 ---------- */
+
+    async function onChainVerify() {
+        if (state.chain.verifying || state.chain.submitting) return;
+        var name = chainEl.name ? chainEl.name.value.trim() : "";
+        if (!name) {
+            chainSetFormError("请输入节点名称");
+            state.chain.checkPassed = false;
+            chainUpdateCheckButton();
+            return;
+        }
+        var nameError = chainNameErrorText(name);
+        if (nameError) {
+            chainSetFormError(nameError);
+            state.chain.checkPassed = false;
+            chainUpdateCheckButton();
+            return;
+        }
+        var collected = collectCustomProxy();
+        if (collected.error) {
+            chainSetFormError(collected.error);
+            state.chain.checkPassed = false;
+            chainUpdateCheckButton();
+            return;
+        }
+        chainSetFormError("");
+        var token = state.chain.verifyToken + 1;
+        state.chain.verifyToken = token;
+        state.chain.verifying = true;
+        state.chain.checkPassed = false;
+        chainSetCheckResult({ state: "wait", text: "正在验证代理可用性…" });
+        chainUpdateCheckButton();
+        var r = null;
+        var failed = "";
+        try {
+            r = await api("/api/check", { method: "POST", body: collected.payload });
+        } catch (e) {
+            failed = chainErrText(e);
+        }
+        if (token !== state.chain.verifyToken) return;
+        state.chain.verifying = false;
+        if (failed) {
+            chainSetCheckResult({ state: "fail", text: "验证失败：" + failed });
+            chainUpdateCheckButton();
+            return;
+        }
+        if (r && r.ok && r.body && r.body.success === true) {
+            var info = [];
+            if (r.body.ip) info.push("出口 IP " + r.body.ip);
+            var loc = [];
+            if (r.body.country) loc.push(r.body.country);
+            if (r.body.city) loc.push(r.body.city);
+            if (loc.length) info.push(loc.join(" · "));
+            info.push((Number(r.body.responseTime) || 0) + " ms");
+            state.chain.checkPassed = true;
+            chainSetCheckResult({ state: "ok", text: "验证通过：" + info.join(" · ") });
+        } else {
+            var reason = r && r.body && r.body.error ? r.body.error : (r ? errOf(r) : "未知错误");
+            chainSetCheckResult({ state: "fail", text: "验证失败：" + reason });
+        }
+        chainUpdateCheckButton();
+    }
+
+    async function onChainSubmit() {
+        if (!state.chain.checkPassed || state.chain.submitting) return;
+        var collected = collectCustomProxy();
+        if (collected.error) {
+            chainSetFormError(collected.error);
+            state.chain.checkPassed = false;
+            chainUpdateCheckButton();
+            return;
+        }
+        var name = chainEl.name ? chainEl.name.value.trim() : "";
+        var nameError = chainNameErrorText(name);
+        if (!name) {
+            chainSetFormError("请输入节点名称");
+            chainUpdateCheckButton();
+            return;
+        }
+        if (nameError) {
+            chainSetFormError(nameError);
+            chainUpdateCheckButton();
+            return;
+        }
+        chainSetFormError("");
+        var payload = {
+            source: "custom",
+            name: name,
+            protocol: collected.payload.protocol,
+            host: collected.payload.host,
+            port: collected.payload.port,
+            username: collected.payload.username,
+            password: collected.payload.password
+        };
+        state.chain.submitting = true;
+        chainUpdateCheckButton();
+        var r = null;
+        var failed = "";
+        try {
+            r = await api("/api/chain", { method: "POST", body: payload });
+        } catch (e) {
+            failed = chainErrText(e);
+        }
+        state.chain.submitting = false;
+        if (failed) {
+            chainSetFormError("添加失败：" + failed);
+            toast("添加失败", "err");
+            chainUpdateCheckButton();
+            return;
+        }
+        if (r && r.ok && r.body && r.body.ok === true) {
+            var saved = r.body.node;
+            var label = saved && saved.name ? saved.name : name;
+            toast("已添加「" + label + "」", "ok");
+            log("已添加自定义链式节点「" + label + "」", "ok");
+            closeChainModal();
+            await loadChainList();
+            return;
+        }
+        var msg = r && r.body && r.body.error ? r.body.error : (r ? errOf(r) : "未知错误");
+        var code = r && r.body && r.body.code ? r.body.code : "";
+        chainSetFormError("添加失败：" + msg);
+        toast("添加失败：" + msg, "err");
+        if (code === "CHECK_FAILED") state.chain.checkPassed = false;
+        chainUpdateCheckButton();
+    }
+
+    /* ---------- CM 代理池 ---------- */
+
+    /**
+     * 与原始地址 + 3 个镜像并发拉取文本，Promise.any 取先成功者并中止其余请求。
+     * @param {string} originalUrl 原始地址
+     * @param {string} [description] 日志里的资源描述
+     * @returns {Promise<string>}
+     */
+    async function fetchWithAutoMirror(originalUrl, description) {
+        var desc = description || "资源";
+        var candidates = [{ url: originalUrl, label: "原始链接" }];
+        if (typeof originalUrl === "string" && originalUrl.indexOf(RAW_GITHUB_PREFIX) === 0) {
+            for (var i = 0; i < RAW_MIRROR_DOMAINS.length; i += 1) {
+                candidates.push({
+                    url: RAW_MIRROR_DOMAINS[i] + originalUrl.slice(RAW_GITHUB_PREFIX.length),
+                    label: "备用镜像 " + (i + 1)
+                });
+            }
+        }
+        console.log("[请求RAW] 进度: 并发拉取 " + desc + "，候选源数量=" + candidates.length);
+        var controllers = [];
+        for (var c = 0; c < candidates.length; c += 1) controllers.push(new AbortController());
+        var hasWinner = false;
+        var requests = candidates.map(function (candidate, index) {
+            return (async function () {
+                try {
+                    console.log("[请求RAW] 进度: 发起" + candidate.label + "请求 URL=" + candidate.url);
+                    var response = await fetch(candidate.url, {
+                        signal: controllers[index].signal,
+                        credentials: "same-origin"
+                    });
+                    if (!response.ok) throw new Error("HTTP " + response.status);
+                    var text = await response.text();
+                    return { url: candidate.url, label: candidate.label, index: index, text: text };
+                } catch (error) {
+                    if (!(hasWinner && error && error.name === "AbortError")) {
+                        console.warn("[请求RAW] ❌ " + candidate.label + "拉取失败: " + (error && error.message ? error.message : error));
+                    }
+                    throw error;
+                }
+            })();
+        });
+        try {
+            var winner = await Promise.any(requests);
+            hasWinner = true;
+            for (var w = 0; w < controllers.length; w += 1) {
+                if (w !== winner.index) {
+                    try { controllers[w].abort(); } catch (e) { /* 忽略 */ }
+                }
+            }
+            console.log("[请求RAW] 成功: 从" + winner.label + "拉取 " + desc + "，长度=" + winner.text.length + " 字符");
+            return winner.text;
+        } catch (error) {
+            var mirrorCount = Math.max(candidates.length - 1, 0);
+            throw new Error(mirrorCount > 0
+                ? desc + "拉取失败，已尝试原始链接和全部" + mirrorCount + "个备用镜像"
+                : desc + "拉取失败，原始链接不可用");
+        }
+    }
+
+    function safeDecodeText(value) {
+        try {
+            return decodeURIComponent(value);
+        } catch (e) {
+            return value;
+        }
+    }
+
+    /** 解析 CM 池条目的 proxy 字符串（支持 socks5:// http:// https://、user:pass@、IPv6 方括号）。 */
+    function parseCmProxyUrl(rawProxy, fallbackProtocol) {
+        var text = typeof rawProxy === "string" ? rawProxy.trim() : "";
+        if (!text) return null;
+        var protocol = fallbackProtocol === "http" || fallbackProtocol === "https" ? fallbackProtocol : "socks5";
+        var rest = text;
+        var match = /^(socks5|http|https):\/\/(.+)$/i.exec(text);
+        if (match) {
+            protocol = match[1].toLowerCase();
+            rest = match[2];
+        }
+        var hashIndex = rest.indexOf("#");
+        if (hashIndex >= 0) rest = rest.slice(0, hashIndex);
+        var atIndex = rest.lastIndexOf("@");
+        var username = "";
+        var password = "";
+        var hostPart = rest;
+        if (atIndex >= 0) {
+            var auth = rest.slice(0, atIndex);
+            hostPart = rest.slice(atIndex + 1);
+            var colonIndex = auth.indexOf(":");
+            if (colonIndex >= 0) {
+                username = safeDecodeText(auth.slice(0, colonIndex));
+                password = safeDecodeText(auth.slice(colonIndex + 1));
+            } else {
+                username = safeDecodeText(auth);
+                password = "";
+            }
+        }
+        if ((username.length > 0) !== (password.length > 0)) return null;
+        hostPart = hostPart.split("/")[0].trim();
+        var host = "";
+        var portText = "";
+        if (hostPart.charAt(0) === "[") {
+            var closeIndex = hostPart.indexOf("]");
+            if (closeIndex < 0) return null;
+            host = hostPart.slice(1, closeIndex);
+            if (hostPart.charAt(closeIndex + 1) === ":") portText = hostPart.slice(closeIndex + 2);
+        } else {
+            var lastColon = hostPart.lastIndexOf(":");
+            if (lastColon < 0) return null;
+            host = hostPart.slice(0, lastColon);
+            portText = hostPart.slice(lastColon + 1);
+        }
+        host = host.trim();
+        if (!chainHostLooksValid(host)) return null;
+        if (!/^\d{1,5}$/.test(portText)) return null;
+        var port = Number(portText);
+        if (!isFinite(port) || port < 1 || port > 65535) return null;
+        return { protocol: protocol, host: host, port: port, username: username, password: password };
+    }
+
+    function parseCmProxyEntry(item, fallbackProtocol, index) {
+        if (!item || typeof item !== "object") return null;
+        var parsed = parseCmProxyUrl(item.proxy, fallbackProtocol);
+        if (!parsed) return null;
+        var countryCn = typeof item.country_cn === "string" ? item.country_cn : "";
+        var country = typeof item.country === "string" ? item.country : "";
+        var countryEmoji = typeof item.country_emoji === "string" ? item.country_emoji : "";
+        // 地区键：优先 country_cn，缺失回退 country，再回退「未知地区」；emoji 仅用于展示
+        var regionName = countryCn.trim() || country.trim() || "未知地区";
+        return {
+            index: index,
+            protocol: parsed.protocol,
+            host: parsed.host,
+            port: parsed.port,
+            username: parsed.username,
+            password: parsed.password,
+            rawProxy: String(item.proxy || ""),
+            countryEmoji: countryEmoji,
+            countryCn: countryCn,
+            countryEn: typeof item.country_en === "string" ? item.country_en : "",
+            country: country,
+            city: typeof item.city === "string" ? item.city : "",
+            regionKey: regionName,
+            regionEmoji: countryEmoji.trim(),
+            status: { state: "pending" }
+        };
+    }
+
+    function cmEntryCountryText(entry) {
+        return entry.countryCn || entry.countryEn || entry.country || entry.city || "未知";
+    }
+
+    function cmEntryMaskedProxy(entry) {
+        var host = entry.host.indexOf(":") >= 0 ? "[" + entry.host + "]" : entry.host;
+        var auth = entry.username ? "***@" : "";
+        return entry.protocol + "://" + auth + host + ":" + entry.port;
+    }
+
+    /** 链式节点 / CM 条目的去重键（与后端 chainProxyKey 一致）。 */
+    function chainProxyKeyOf(obj) {
+        return String(obj && obj.protocol ? obj.protocol : "").toLowerCase()
+            + "|" + String(obj && obj.host ? obj.host : "").toLowerCase()
+            + "|" + String(obj && obj.port ? Number(obj.port) : "")
+            + "|" + String(obj && obj.username ? obj.username : "");
+    }
+
+    function isCmEntryAdded(entry) {
+        var key = chainProxyKeyOf(entry);
+        for (var i = 0; i < state.chain.nodes.length; i += 1) {
+            if (chainProxyKeyOf(state.chain.nodes[i]) === key) return true;
+        }
+        return false;
+    }
+
+    function cmEntryBaseName(entry) {
+        var emoji = entry.countryEmoji || "🌐";
+        var country = entry.countryCn || entry.countryEn || entry.country || entry.city || "未知";
+        return emoji + " " + country + "-" + String(entry.protocol || "").toUpperCase();
+    }
+
+    /** 当前地区下的全部条目（按原列表顺序）。 */
+    function cmRegionEntries(regionKey) {
+        var out = [];
+        var entries = state.chain.cmEntries || [];
+        for (var i = 0; i < entries.length; i += 1) {
+            var entry = entries[i];
+            if (entry && entry.regionKey === regionKey) out.push(entry);
+        }
+        return out;
+    }
+
+    /** 按地区聚合 CM 条目：返回按数量降序、同数量按名称升序（码点稳定）排列的地区列表。 */
+    function buildCmRegions(entries) {
+        var map = {};
+        var list = [];
+        for (var i = 0; i < entries.length; i += 1) {
+            var entry = entries[i];
+            if (!entry) continue;
+            var key = entry.regionKey || "未知地区";
+            if (!Object.prototype.hasOwnProperty.call(map, key)) {
+                map[key] = { key: key, label: key, emoji: entry.regionEmoji || "", count: 0 };
+                list.push(map[key]);
+            }
+            map[key].count += 1;
+            if (!map[key].emoji && entry.regionEmoji) map[key].emoji = entry.regionEmoji;
+        }
+        list.sort(function (a, b) {
+            if (b.count !== a.count) return b.count - a.count;
+            if (a.key < b.key) return -1;
+            if (a.key > b.key) return 1;
+            return 0;
+        });
+        return list;
+    }
+
+    /** 地区下拉选项文案：<国旗> <地区名>（N 个）。 */
+    function cmRegionLabel(region) {
+        var prefix = region.emoji ? region.emoji + " " : "";
+        return prefix + region.label + "（" + region.count + " 个）";
+    }
+
+    /** 重建地区下拉选项；无地区时禁用并显示占位项。 */
+    function renderCmRegionOptions(regions) {
+        if (!chainEl.cmRegion) return;
+        chainEl.cmRegion.textContent = "";
+        if (!regions || !regions.length) {
+            var placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = "暂无地区";
+            chainEl.cmRegion.appendChild(placeholder);
+            chainEl.cmRegion.disabled = true;
+            return;
+        }
+        for (var i = 0; i < regions.length; i += 1) {
+            var option = document.createElement("option");
+            option.value = regions[i].key;
+            option.textContent = cmRegionLabel(regions[i]);
+            chainEl.cmRegion.appendChild(option);
+        }
+        chainEl.cmRegion.disabled = false;
+    }
+
+    /** 顶部汇总：共 N 个代理 · M 个地区（并说明按地区验证）。 */
+    function updateCmSummary(total, regionCount) {
+        if (!chainEl.cmSummary) return;
+        if (!total) {
+            chainEl.cmSummary.textContent = "共 0 个代理 · 0 个地区";
+            return;
+        }
+        chainEl.cmSummary.textContent = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 按地区验证（切换地区自动重新验证）";
+    }
+
+    function updateCmStatus(done, total, okCount) {
+        if (!chainEl.cmStatus) return;
+        var ok = typeof okCount === "number" ? okCount : 0;
+        chainEl.cmStatus.textContent = "已验证 " + done + " / " + total + " · 可用 " + ok;
+    }
+
+    function updateCmButton(entry, refs) {
+        if (!refs || !refs.btn) return;
+        var btn = refs.btn;
+        var status = entry.status || { state: "pending" };
+        var key = chainProxyKeyOf(entry);
+        if (status.state === "pending" || status.state === "testing") {
+            btn.hidden = false;
+            btn.disabled = true;
+            btn.classList.remove("btn-primary");
+            btn.textContent = status.state === "testing" ? "验证中…" : "等待验证";
+            return;
+        }
+        if (status.state !== "ok") {
+            btn.hidden = true;
+            btn.disabled = true;
+            btn.textContent = "不可用";
+            return;
+        }
+        btn.hidden = false;
+        if (isCmEntryAdded(entry)) {
+            btn.disabled = true;
+            btn.classList.remove("btn-primary");
+            btn.textContent = "已添加";
+        } else if (state.chain.cmAdding[key]) {
+            btn.disabled = true;
+            btn.classList.remove("btn-primary");
+            btn.textContent = "添加中…";
+        } else {
+            btn.disabled = false;
+            btn.classList.add("btn-primary");
+            btn.textContent = "添加";
+        }
+    }
+
+    function updateCmItem(entry) {
+        if (!entry || typeof entry.index !== "number") return;
+        var refs = state.chain.cmEls[entry.index];
+        if (!refs) return;
+        var status = entry.status || { state: "pending" };
+        var itemClass = "chain-cm-item";
+        var statusText = "待验证";
+        var title = "尚未验证";
+        if (status.state === "testing") {
+            itemClass += " is-testing";
+            statusText = "验证中…";
+            title = "正在验证代理可用性";
+        } else if (status.state === "ok") {
+            itemClass += " is-ok";
+            statusText = "可用 · " + (Number(status.ms) || 0) + " ms";
+            title = "出口 IP " + (status.ip || "未知") + (status.country ? " · " + status.country : "");
+        } else if (status.state === "fail") {
+            itemClass += " is-fail";
+            statusText = "不可用";
+            title = status.error ? String(status.error) : "代理验证失败";
+        }
+        setClass(refs.root, itemClass);
+        if (refs.status) {
+            refs.status.textContent = statusText;
+            refs.status.setAttribute("title", title);
+        }
+        updateCmButton(entry, refs);
+    }
+
+    function renderCmList() {
+        if (!chainEl.cmList) return;
+        chainEl.cmList.textContent = "";
+        state.chain.cmEls = [];
+        var allEntries = state.chain.cmEntries || [];
+        if (!allEntries.length) {
+            var empty = document.createElement("p");
+            empty.className = "chain-cm-empty";
+            empty.textContent = state.chain.cmLoading ? "正在加载代理列表…" : "暂无可展示的代理，点击「重新加载」重试";
+            chainEl.cmList.appendChild(empty);
+            return;
+        }
+        // 只渲染当前选中地区的代理（避免上千行 DOM）；未选地区时按全部兜底（正常不会出现）
+        var regionKey = state.chain.cmRegion;
+        var entries = [];
+        for (var r = 0; r < allEntries.length; r += 1) {
+            if (!regionKey || allEntries[r].regionKey === regionKey) entries.push(allEntries[r]);
+        }
+        if (!entries.length) {
+            var noRegion = document.createElement("p");
+            noRegion.className = "chain-cm-empty";
+            noRegion.textContent = "该地区暂无可展示的代理";
+            chainEl.cmList.appendChild(noRegion);
+            return;
+        }
+        var shown = 0;
+        for (var i = 0; i < entries.length; i += 1) {
+            var entry = entries[i];
+            var status = entry.status || { state: "pending" };
+            if (state.chain.cmOnlyUsable && status.state !== "ok") continue;
+            shown += 1;
+            var item = document.createElement("div");
+            item.className = "chain-cm-item";
+
+            var main = document.createElement("div");
+            main.className = "chain-cm-main";
+
+            var title = document.createElement("div");
+            title.className = "chain-cm-title";
+            var flag = document.createElement("span");
+            flag.className = "chain-cm-flag";
+            flag.textContent = entry.countryEmoji || "🌐";
+            title.appendChild(flag);
+            var country = document.createElement("span");
+            country.className = "chain-cm-country";
+            country.textContent = cmEntryCountryText(entry);
+            title.appendChild(country);
+            var st = document.createElement("span");
+            st.className = "chain-cm-state";
+            title.appendChild(st);
+            main.appendChild(title);
+
+            var proxy = document.createElement("code");
+            proxy.className = "chain-cm-proxy";
+            proxy.textContent = cmEntryMaskedProxy(entry);
+            main.appendChild(proxy);
+            item.appendChild(main);
+
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn chain-cm-add";
+            btn.textContent = "添加";
+            (function (boundEntry, boundBtn) {
+                boundBtn.addEventListener("click", runSafely(function () { return addCmEntry(boundEntry); }));
+            })(entry, btn);
+            item.appendChild(btn);
+
+            state.chain.cmEls[entry.index] = { root: item, status: st, btn: btn };
+            chainEl.cmList.appendChild(item);
+            updateCmItem(entry);
+        }
+        if (!shown) {
+            var none = document.createElement("p");
+            none.className = "chain-cm-empty";
+            none.textContent = state.chain.cmOnlyUsable ? "该地区还没有验证为可用的代理" : "该地区暂无可展示的代理";
+            chainEl.cmList.appendChild(none);
+        }
+    }
+
+    /** 加载并全量验证当前选中的 CM 代理池列表（token 丢弃过期结果）。 */
+    async function loadCmProxyList() {
+        if (!state.chain.enabled) return;
+        var protocol = chainEl.cmProtocol ? String(chainEl.cmProtocol.value || "").toLowerCase() : "socks5";
+        if (protocol !== "socks5" && protocol !== "http" && protocol !== "https") protocol = "socks5";
+        state.chain.cmProtocol = protocol;
+        var token = state.chain.cmToken + 1;
+        state.chain.cmToken = token;
+        state.chain.cmLoading = true;
+        state.chain.cmEntries = [];
+        state.chain.cmEls = [];
+        state.chain.cmAdding = {};
+        state.chain.cmRegions = [];
+        state.chain.cmRegion = "";
+        renderCmRegionOptions([]);
+        if (chainEl.cmList) chainEl.cmList.textContent = "";
+        if (chainEl.cmSummary) {
+            chainEl.cmSummary.textContent = "CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。";
+        }
+        if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在加载 " + protocol.toUpperCase() + " 列表…";
+        if (chainEl.cmLoad) chainEl.cmLoad.disabled = true;
+        var url = CHAIN_CM_LISTS[protocol];
+        var text = null;
+        var loadErr = "";
+        try {
+            text = await fetchWithAutoMirror(url, "CM " + protocol.toUpperCase() + " 列表");
+        } catch (e) {
+            loadErr = chainErrText(e);
+        }
+        if (token !== state.chain.cmToken) return;
+        if (loadErr) {
+            state.chain.cmLoading = false;
+            if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
+            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载失败：" + loadErr;
+            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "加载失败，暂无代理数据";
+            renderCmList();
+            toast("CM 代理池加载失败", "err");
+            log("CM 代理池加载失败：" + loadErr, "err");
+            return;
+        }
+        var list = null;
+        try {
+            list = JSON.parse(text);
+        } catch (e) {
+            list = null;
+        }
+        if (!Array.isArray(list)) {
+            state.chain.cmLoading = false;
+            if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
+            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "列表格式非法（不是 JSON 数组）";
+            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "列表格式非法，暂无代理数据";
+            renderCmList();
+            toast("CM 代理池列表格式非法", "err");
+            return;
+        }
+        var entries = [];
+        for (var i = 0; i < list.length; i += 1) {
+            var parsed = parseCmProxyEntry(list[i], protocol, entries.length);
+            if (parsed) entries.push(parsed);
+        }
+        state.chain.cmEntries = entries;
+        state.chain.cmLoading = false;
+        if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
+        var regions = buildCmRegions(entries);
+        state.chain.cmRegions = regions;
+        renderCmRegionOptions(regions);
+        updateCmSummary(entries.length, regions.length);
+        if (!entries.length) {
+            state.chain.cmRegion = "";
+            if (chainEl.cmStatus) chainEl.cmStatus.textContent = "列表为空或没有可解析的代理";
+            renderCmList();
+            return;
+        }
+        // 默认选中按数量降序第一的地区（同数量按名称稳定排序），并立即自动验证该地区
+        await verifyCmRegion(token, regions[0].key);
+    }
+
+    /**
+     * 切换地区并验证该地区：token 已由调用方更新；旧地区的在途验证结果会被丢弃，
+     * 残留的「验证中」状态复位为待验证。
+     * @param {number} token 当前验证令牌
+     * @param {string} regionKey 地区键
+     */
+    async function verifyCmRegion(token, regionKey) {
+        if (token !== state.chain.cmToken) return;
+        var entries = state.chain.cmEntries || [];
+        for (var i = 0; i < entries.length; i += 1) {
+            var item = entries[i];
+            if (item && item.status && item.status.state === "testing") item.status = { state: "pending" };
+        }
+        state.chain.cmRegion = regionKey;
+        if (chainEl.cmRegion) chainEl.cmRegion.value = regionKey;
+        var regionEntries = cmRegionEntries(regionKey);
+        for (var j = 0; j < regionEntries.length; j += 1) regionEntries[j].status = { state: "pending" };
+        renderCmList();
+        updateCmStatus(0, regionEntries.length, 0);
+        await verifyCmEntries(token, regionEntries);
+    }
+
+    async function verifyCmEntries(token, entries) {
+        var list = Array.isArray(entries) ? entries : [];
+        var total = list.length;
+        if (!total) {
+            updateCmStatus(0, 0, 0);
+            renderCmList();
+            return;
+        }
+        var index = 0;
+        var done = 0;
+        var okCount = 0;
+        var workers = [];
+        async function worker() {
+            while (index < list.length) {
+                if (token !== state.chain.cmToken) return;
+                var current = list[index];
+                index += 1;
+                current.status = { state: "testing" };
+                updateCmItem(current);
+                var result = { state: "fail", ms: 0, error: "" };
+                try {
+                    var r = await api("/api/check", {
+                        method: "POST",
+                        body: {
+                            protocol: current.protocol,
+                            host: current.host,
+                            port: current.port,
+                            username: current.username,
+                            password: current.password
+                        }
+                    });
+                    if (r.ok && r.body && r.body.success === true) {
+                        result = {
+                            state: "ok",
+                            ms: Number(r.body.responseTime) || 0,
+                            error: "",
+                            ip: r.body.ip || "",
+                            country: r.body.country || ""
+                        };
+                    } else {
+                        result = { state: "fail", ms: 0, error: r.body && r.body.error ? r.body.error : errOf(r) };
+                    }
+                } catch (e) {
+                    result = { state: "fail", ms: 0, error: chainErrText(e) };
+                }
+                if (token !== state.chain.cmToken) return;
+                current.status = result;
+                done += 1;
+                if (result.state === "ok") okCount += 1;
+                updateCmItem(current);
+                updateCmStatus(done, total, okCount);
+            }
+        }
+        var workerCount = Math.min(CHAIN_CM_CHECK_WORKERS, total);
+        for (var w = 0; w < workerCount; w += 1) workers.push(worker());
+        await Promise.all(workers);
+        if (token !== state.chain.cmToken) return;
+        updateCmStatus(total, total, okCount);
+        renderCmList();
+        log("CM 代理池验证完成：" + state.chain.cmProtocol.toUpperCase() + " · " + (state.chain.cmRegion || "未知地区")
+            + " 可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "info");
+    }
+
+    async function addCmEntry(entry) {
+        if (!state.chain.enabled || !entry) return;
+        var status = entry.status || { state: "pending" };
+        if (status.state !== "ok") return;
+        if (isCmEntryAdded(entry)) return;
+        var key = chainProxyKeyOf(entry);
+        if (state.chain.cmAdding[key]) return;
+        state.chain.cmAdding[key] = true;
+        updateCmItem(entry);
+        var baseName = cmEntryBaseName(entry);
+        var body = {
+            source: "cm",
+            baseName: baseName,
+            protocol: entry.protocol,
+            host: entry.host,
+            port: entry.port,
+            username: entry.username,
+            password: entry.password
+        };
+        var r = null;
+        var failed = "";
+        try {
+            r = await api("/api/chain", { method: "POST", body: body });
+        } catch (e) {
+            failed = chainErrText(e);
+        }
+        delete state.chain.cmAdding[key];
+        if (failed) {
+            toast("添加失败：" + failed, "err");
+            log("CM 代理添加失败：" + failed, "err");
+            updateCmItem(entry);
+            return;
+        }
+        if (r && r.ok && r.body && r.body.ok === true) {
+            var saved = r.body.node;
+            var label = saved && saved.name ? saved.name : baseName;
+            toast("已添加「" + label + "」", "ok");
+            log("已从 CM 代理池添加链式节点「" + label + "」", "ok");
+            await loadChainList();
+            renderCmList();
+            return;
+        }
+        var msg = r && r.body && r.body.error ? r.body.error : (r ? errOf(r) : "未知错误");
+        toast("添加失败：" + msg, "err");
+        log("CM 代理添加失败：" + msg, "err");
+        updateCmItem(entry);
+    }
+
+    /* ---------- 事件绑定 ---------- */
+
+    function bindChain() {
+        cacheChainEls();
+
+        if (chainEl.btnAdd) {
+            chainEl.btnAdd.addEventListener("click", function () {
+                try {
+                    openChainModal();
+                } catch (e) {
+                    toast("打开添加弹窗失败", "err");
+                }
+            });
+        }
+        if (chainEl.btnTestAll) chainEl.btnTestAll.addEventListener("click", runSafely(testAllChainNodes));
+
+        if (chainEl.modalClose) {
+            chainEl.modalClose.addEventListener("click", function () {
+                closeChainModal();
+            });
+        }
+        if (chainEl.modalBackdrop) {
+            chainEl.modalBackdrop.addEventListener("mousedown", function (ev) {
+                if (ev.target === chainEl.modalBackdrop) closeChainModal();
+            });
+        }
+        if (chainEl.modeCustom) {
+            chainEl.modeCustom.addEventListener("click", function () {
+                setChainMode("custom");
+            });
+        }
+        if (chainEl.modeCm) {
+            chainEl.modeCm.addEventListener("click", function () {
+                setChainMode("cm");
+            });
+        }
+
+        var formFields = [chainEl.name, chainEl.protocol, chainEl.port, chainEl.host, chainEl.username, chainEl.password];
+        for (var i = 0; i < formFields.length; i += 1) {
+            var field = formFields[i];
+            if (!field) continue;
+            field.addEventListener("input", onChainFormInput);
+            field.addEventListener("change", onChainFormInput);
+        }
+        if (chainEl.passToggle) {
+            chainEl.passToggle.addEventListener("click", function () {
+                if (!chainEl.password) return;
+                var showing = chainEl.password.type === "text";
+                chainEl.password.type = showing ? "password" : "text";
+                chainEl.passToggle.textContent = showing ? "显示" : "隐藏";
+            });
+        }
+        if (chainEl.btnCheck) chainEl.btnCheck.addEventListener("click", runSafely(onChainVerify));
+        if (chainEl.btnSubmit) chainEl.btnSubmit.addEventListener("click", runSafely(onChainSubmit));
+
+        if (chainEl.cmProtocol) {
+            chainEl.cmProtocol.addEventListener("change", function () {
+                // 切换协议：令牌 +1 立即丢弃旧协议的验证结果，再加载新列表
+                state.chain.cmToken += 1;
+                state.chain.cmEntries = [];
+                state.chain.cmEls = [];
+                state.chain.cmAdding = {};
+                state.chain.cmLoading = false;
+                loadCmProxyList();
+            });
+        }
+        if (chainEl.cmLoad) {
+            chainEl.cmLoad.addEventListener("click", runSafely(function () { return loadCmProxyList(); }));
+        }
+        if (chainEl.cmRegion) {
+            chainEl.cmRegion.addEventListener("change", function () {
+                if (!state.chain.enabled || state.chain.cmLoading) return;
+                var key = String(chainEl.cmRegion.value || "");
+                if (!key) return;
+                // 切换地区：令牌 +1 丢弃旧地区在途验证结果，立即自动验证新地区
+                state.chain.cmToken += 1;
+                var token = state.chain.cmToken;
+                if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在验证所选地区…";
+                runSafely(function () { return verifyCmRegion(token, key); })();
+            });
+        }
+        if (chainEl.cmOnlyUsable) {
+            chainEl.cmOnlyUsable.addEventListener("change", function () {
+                state.chain.cmOnlyUsable = !!chainEl.cmOnlyUsable.checked;
+                renderCmList();
+            });
+        }
+
+        if (!chainKeydownBound) {
+            chainKeydownBound = true;
+            document.addEventListener("keydown", function (ev) {
+                if (!state.chain.modalOpen) return;
+                if (ev.key === "Escape" || ev.keyCode === 27) {
+                    ev.preventDefault();
+                    closeChainModal();
+                }
+            });
         }
     }
 

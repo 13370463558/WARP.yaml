@@ -355,6 +355,30 @@
                 </div>
             </section>
 
+            <!-- 链式管理：由 app.js 在 /version 构建号达标后移除 hidden 并初始化（低版本后端保持隐藏） -->
+            <section class="panel" aria-label="链式管理" id="chain-panel" hidden>
+                <div class="panel-head">
+                    <div class="panel-title">
+                        <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-zap"></use></svg></span>
+                        <div>
+                            <h2>链式管理</h2>
+                            <p>已内置 VPN Gate 住宅节点链式代理</p>
+                        </div>
+                    </div>
+                    <div class="chain-head-actions">
+                        <button class="btn" id="btn-chain-test-all" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>一键测试</span>
+                        </button>
+                        <button class="btn btn-primary" id="btn-chain-add" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg><span>添加链式落地代理</span>
+                        </button>
+                    </div>
+                </div>
+                <p class="chain-summary" id="chain-summary">尚未添加链式落地节点</p>
+                <div class="chain-list" id="chain-list"></div>
+                <p class="chain-empty" id="chain-empty">还没有链式落地节点。点击「添加链式落地代理」自定义添加。</p>
+            </section>
+
             <!-- 运行日志 -->
             <section class="panel panel-logs" aria-label="运行日志">
                 <div class="panel-head">
@@ -551,6 +575,115 @@
                 <span class="spinner" id="wf-done-spinner" aria-hidden="true"></span>
                 <span id="wf-done-text">执行中…</span>
             </button>
+        </div>
+    </div>
+</div>
+
+<!-- 链式落地代理添加弹窗（仅版本达标后由 app.js 打开） -->
+<div class="modal-backdrop" id="chain-modal-backdrop" hidden>
+    <div class="modal modal-chain" id="chain-modal" role="dialog" aria-modal="true" aria-labelledby="chain-modal-title" tabindex="-1">
+        <button class="modal-close" id="chain-modal-close" type="button" aria-label="关闭弹窗">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+        <div class="modal-head">
+            <div class="modal-icon is-accent" aria-hidden="true">
+                <svg class="icon"><use href="#i-zap"></use></svg>
+            </div>
+            <div class="modal-head-text">
+                <span class="modal-kicker">Chain Proxy</span>
+                <h2 class="modal-title" id="chain-modal-title">添加链式落地代理</h2>
+            </div>
+        </div>
+
+        <div class="chain-mode-tabs" role="tablist" aria-label="添加方式">
+            <button class="chain-mode-tab is-active" id="chain-mode-custom" type="button" role="tab" aria-selected="true">自定义代理</button>
+            <button class="chain-mode-tab" id="chain-mode-cm" type="button" role="tab" aria-selected="false">CM代理池</button>
+        </div>
+
+        <!-- 自定义代理 -->
+        <div class="chain-pane" id="chain-pane-custom">
+            <div class="chain-form">
+                <label class="chain-field" for="chain-name">
+                    <span>节点名称</span>
+                    <input id="chain-name" type="text" autocomplete="off" spellcheck="false" placeholder="例如 我的家宽-1">
+                </label>
+                <p class="chain-error" id="chain-name-error" hidden></p>
+
+                <div class="chain-field-row">
+                    <label class="chain-field" for="chain-protocol">
+                        <span>代理协议</span>
+                        <select id="chain-protocol">
+                            <option value="socks5">SOCKS5</option>
+                            <option value="http">HTTP</option>
+                            <option value="https">HTTPS</option>
+                        </select>
+                    </label>
+                    <label class="chain-field" for="chain-port">
+                        <span>代理端口</span>
+                        <input id="chain-port" type="text" inputmode="numeric" autocomplete="off" placeholder="1080">
+                    </label>
+                </div>
+
+                <label class="chain-field" for="chain-host">
+                    <span>代理服务器</span>
+                    <input id="chain-host" type="text" autocomplete="off" spellcheck="false" placeholder="IP 或域名（IPv6 直接填写）">
+                </label>
+
+                <div class="chain-field-row">
+                    <label class="chain-field" for="chain-username">
+                        <span>用户名</span>
+                        <input id="chain-username" type="text" autocomplete="off" spellcheck="false" placeholder="无则留空">
+                    </label>
+                    <label class="chain-field" for="chain-password">
+                        <span>密码</span>
+                        <span class="chain-pass-wrap">
+                            <input id="chain-password" type="password" autocomplete="new-password" placeholder="无则留空">
+                            <button class="mini-btn" id="chain-pass-toggle" type="button" aria-label="显示或隐藏密码">显示</button>
+                        </span>
+                    </label>
+                </div>
+
+                <p class="chain-hint" id="chain-protocol-hint" hidden>HTTPS 代理：已开启跳过证书验证。</p>
+                <p class="chain-error" id="chain-form-error" hidden></p>
+
+                <div class="chain-form-actions">
+                    <button class="btn" id="btn-chain-check" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span id="btn-chain-check-text">可用性验证</span>
+                    </button>
+                    <button class="btn btn-primary" id="btn-chain-submit" type="button" disabled>添加</button>
+                </div>
+                <p class="chain-check-result" id="chain-check-result" hidden></p>
+            </div>
+        </div>
+
+        <!-- CM 代理池 -->
+        <div class="chain-pane" id="chain-pane-cm" hidden>
+            <div class="chain-cm-bar">
+                <label class="chain-field chain-field-inline" for="chain-cm-protocol">
+                    <span>代理协议</span>
+                    <select id="chain-cm-protocol">
+                        <option value="socks5">SOCKS5</option>
+                        <option value="http">HTTP</option>
+                        <option value="https">HTTPS</option>
+                    </select>
+                </label>
+                <label class="chain-field chain-field-inline" for="chain-cm-region">
+                    <span>地区</span>
+                    <select id="chain-cm-region" disabled>
+                        <option value="">加载后可选</option>
+                    </select>
+                </label>
+                <button class="btn" id="btn-chain-cm-load" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>重新加载</span>
+                </button>
+                <label class="chain-check-inline" for="chain-cm-only-usable">
+                    <input id="chain-cm-only-usable" type="checkbox">
+                    <span>仅显示可用</span>
+                </label>
+            </div>
+            <p class="chain-cm-summary" id="chain-cm-summary">CM 池代理数量较多，加载后按地区同步验证；默认验证代理数量最多的地区，可随时切换。</p>
+            <p class="chain-cm-status" id="chain-cm-status">选择协议后自动加载并验证所选地区</p>
+            <div class="chain-cm-list" id="chain-cm-list"></div>
         </div>
     </div>
 </div>
