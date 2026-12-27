@@ -55,6 +55,7 @@
             submitting: false,
             cmToken: 0,
             cmLoading: false,
+            cmLoadFailed: false, // 无可选地区（三源全失败或全部条目不可解析）：显示状态文案而非「请先选地区」引导
             cmEntries: [],
             cmEls: [],
             cmEmptyEl: null,
@@ -1993,11 +1994,15 @@
             btnCheckText: $("btn-chain-check-text"),
             btnSubmit: $("btn-chain-submit"),
             checkResult: $("chain-check-result"),
+            preview: $("chain-url-preview"),
+            previewCode: $("chain-preview-code"),
+            previewExtra: $("chain-preview-extra"),
             cmRegion: $("chain-cm-region"),
             cmSummary: $("chain-cm-summary"),
             cmLoad: $("btn-chain-cm-load"),
             cmOnlyUsable: $("chain-cm-only-usable"),
             cmStatus: $("chain-cm-status"),
+            cmEmpty: $("chain-cm-empty"),
             cmList: $("chain-cm-list")
         };
     }
@@ -2033,6 +2038,8 @@
         if (state.chain.enabled) return;
         state.chain.enabled = true;
         if (chainEl.panel) chainEl.panel.hidden = false;
+        // 列表到位前先按空态展示：摘要先隐藏，避免与 #chain-empty 出现两句同义文案
+        if (chainEl.summary) chainEl.summary.hidden = true;
         log("已启用链式管理（后端版本 " + (state.chain.version || "未知") + "）", "info");
         loadChainList();
     }
@@ -2046,10 +2053,12 @@
         return null;
     }
 
+    /** 卡片地址文案：协议://host:port（host 为 IPv6 时补方括号）。 */
     function chainAddressText(node) {
         var host = String(node && node.host ? node.host : "");
         if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") host = "[" + host + "]";
-        return host + ":" + String(node && node.port ? node.port : "");
+        var protocol = String(node && node.protocol ? node.protocol : "").toLowerCase();
+        return (protocol ? protocol + "://" : "") + host + ":" + String(node && node.port ? node.port : "");
     }
 
     function chainStatusInfo(node) {
@@ -2072,9 +2081,9 @@
         var info = chainStatusInfo(node);
         if (refs.status) {
             setClass(refs.status, "chip chain-status " + info.cls);
-            refs.status.textContent = info.text;
             refs.status.setAttribute("title", info.full);
         }
+        if (refs.statusText) refs.statusText.textContent = info.text;
         var busy = info.state === "testing";
         if (refs.btnTest) refs.btnTest.disabled = busy || state.chain.testingAll;
         if (refs.btnDel) refs.btnDel.disabled = busy;
@@ -2085,9 +2094,12 @@
         var nodes = state.chain.nodes;
         var total = nodes.length;
         if (!total) {
+            // 空态由 #chain-empty 承载（图标 + 标题 + 描述），摘要隐藏以避免两句同义文案叠加
+            chainEl.summary.hidden = true;
             chainEl.summary.textContent = "尚未添加链式落地节点";
             return;
         }
+        chainEl.summary.hidden = false;
         var tested = 0;
         var ok = 0;
         for (var i = 0; i < total; i += 1) {
@@ -2104,44 +2116,56 @@
     }
 
     function buildChainItem(node) {
-        var item = document.createElement("div");
-        item.className = "chain-item";
+        var item = document.createElement("article");
+        item.className = "chain-card";
         item.setAttribute("data-chain-id", node.id);
 
-        var main = document.createElement("div");
-        main.className = "chain-item-main";
+        var tile = document.createElement("span");
+        tile.className = "proto-tile";
+        var protoText = String(node.protocol || "").toUpperCase();
+        tile.textContent = protoText;
+        tile.setAttribute("aria-label", "协议 " + protoText);
+        item.appendChild(tile);
 
-        var title = document.createElement("div");
-        title.className = "chain-item-title";
+        var body = document.createElement("div");
+        body.className = "chain-card-body";
+
+        var top = document.createElement("div");
+        top.className = "chain-card-top";
         var name = document.createElement("span");
         name.className = "chain-name";
         name.textContent = node.name;
-        title.appendChild(name);
-        var proto = document.createElement("span");
-        proto.className = "chip is-accent";
-        proto.textContent = String(node.protocol || "").toUpperCase();
-        title.appendChild(proto);
+        top.appendChild(name);
         var source = document.createElement("span");
-        source.className = "chip is-muted";
-        source.textContent = node.source === "cm" ? "CM代理池" : "自定义";
-        title.appendChild(source);
-        main.appendChild(title);
+        source.className = "tag-src";
+        source.textContent = node.source === "cm" ? "CM 代理池" : "自定义";
+        top.appendChild(source);
+        if (node.username) {
+            var authTag = document.createElement("span");
+            authTag.className = "tag-src";
+            authTag.textContent = "账密认证";
+            top.appendChild(authTag);
+        }
+        body.appendChild(top);
 
-        var meta = document.createElement("div");
-        meta.className = "chain-item-meta";
         var addr = document.createElement("code");
         addr.className = "chain-addr";
         addr.textContent = chainAddressText(node);
-        meta.appendChild(addr);
+        body.appendChild(addr);
+        item.appendChild(body);
+
+        var side = document.createElement("div");
+        side.className = "chain-side";
 
         var status = document.createElement("span");
         status.className = "chip chain-status is-muted";
-        meta.appendChild(status);
-        main.appendChild(meta);
-        item.appendChild(main);
-
-        var actions = document.createElement("div");
-        actions.className = "chain-item-actions";
+        var dot = document.createElement("span");
+        dot.className = "chip-dot";
+        status.appendChild(dot);
+        var statusText = document.createElement("span");
+        statusText.className = "chain-status-text";
+        status.appendChild(statusText);
+        side.appendChild(status);
 
         var btnTest = document.createElement("button");
         btnTest.type = "button";
@@ -2151,20 +2175,26 @@
         btnTestText.textContent = "测试";
         btnTest.appendChild(btnTestText);
         btnTest.addEventListener("click", runSafely(function () { return testChainNode(node, true); }));
-        actions.appendChild(btnTest);
+        side.appendChild(btnTest);
 
         var btnDel = document.createElement("button");
         btnDel.type = "button";
-        btnDel.className = "mini-btn chain-del";
+        btnDel.className = "mini-btn is-danger";
         btnDel.appendChild(chainIcon("i-trash"));
         var btnDelText = document.createElement("span");
         btnDelText.textContent = "删除";
         btnDel.appendChild(btnDelText);
         btnDel.addEventListener("click", runSafely(function () { return deleteChainNode(node); }));
-        actions.appendChild(btnDel);
+        side.appendChild(btnDel);
 
-        item.appendChild(actions);
-        state.chain.itemEls[node.id] = { root: item, status: status, btnTest: btnTest, btnDel: btnDel };
+        item.appendChild(side);
+        state.chain.itemEls[node.id] = {
+            root: item,
+            status: status,
+            statusText: statusText,
+            btnTest: btnTest,
+            btnDel: btnDel
+        };
         updateChainItem(node);
         return item;
     }
@@ -2398,19 +2428,30 @@
 
     function chainSetCheckResult(res) {
         if (!chainEl.checkResult) return;
+        chainEl.checkResult.textContent = "";
         if (!res) {
             chainEl.checkResult.hidden = true;
-            chainEl.checkResult.textContent = "";
             setClass(chainEl.checkResult, "chain-check-result");
             return;
         }
         chainEl.checkResult.hidden = false;
-        chainEl.checkResult.textContent = res.text || "";
         var cls = "chain-check-result";
-        if (res.state === "ok") cls += " is-ok";
-        else if (res.state === "fail") cls += " is-fail";
-        else cls += " is-wait";
+        var iconId = "i-info";
+        if (res.state === "ok") {
+            cls += " is-ok";
+            iconId = "i-check-circle";
+        } else if (res.state === "fail") {
+            cls += " is-fail";
+            iconId = "i-alert-circle";
+        } else {
+            cls += " is-wait";
+            iconId = "i-refresh";
+        }
         setClass(chainEl.checkResult, cls);
+        chainEl.checkResult.appendChild(chainIcon(iconId));
+        var text = document.createElement("span");
+        text.textContent = res.text || "";
+        chainEl.checkResult.appendChild(text);
     }
 
     function chainUpdateNameError() {
@@ -2430,6 +2471,46 @@
         if (!chainEl.protocolHint) return;
         var protocol = chainEl.protocol ? String(chainEl.protocol.value || "").toLowerCase() : "";
         chainEl.protocolHint.hidden = protocol !== "https";
+    }
+
+    /** 预览里的 host 形态：IPv6 自动补方括号（仅用于预览，不回写输入框）。 */
+    function chainPreviewHost(raw) {
+        var host = String(raw || "").trim();
+        if (!host) return "";
+        if (host.charAt(0) === "[" && host.charAt(host.length - 1) === "]") host = host.slice(1, -1);
+        if (host.indexOf(":") >= 0) host = "[" + host + "]";
+        return host;
+    }
+
+    /** 实时解析预览：protocol://host:port；未填完整用占位符，账密不成对时警示。 */
+    function chainRenderPreview() {
+        if (!chainEl.previewCode) return;
+        var protocol = chainEl.protocol ? String(chainEl.protocol.value || "").toLowerCase() : "socks5";
+        var host = chainPreviewHost(chainEl.host ? chainEl.host.value : "");
+        var port = chainEl.port ? String(chainEl.port.value || "").trim() : "";
+        var complete = host.length > 0 && port.length > 0;
+        chainEl.previewCode.textContent = protocol + "://" + (host || "<服务器>") + ":" + (port || "<端口>");
+        if (chainEl.preview) chainEl.preview.classList.toggle("is-empty", !complete);
+        var hasUser = chainEl.username ? chainEl.username.value.trim().length > 0 : false;
+        var hasPass = chainEl.password ? chainEl.password.value.length > 0 : false;
+        var mismatch = hasUser !== hasPass;
+        var extra = "";
+        if (mismatch) extra = "· 用户名与密码需同时填写";
+        else if (hasUser && hasPass) extra = "· 已填写账密认证";
+        if (chainEl.previewExtra) {
+            chainEl.previewExtra.textContent = extra;
+            chainEl.previewExtra.classList.toggle("is-warn", mismatch);
+        }
+    }
+
+    /** 同步密码显隐按钮：图标、aria-label 与 aria-pressed 跟随密码框类型。 */
+    function chainSyncPassToggle() {
+        if (!chainEl.passToggle || !chainEl.password) return;
+        var showing = chainEl.password.type === "text";
+        chainEl.passToggle.setAttribute("aria-label", showing ? "隐藏密码" : "显示密码");
+        chainEl.passToggle.setAttribute("aria-pressed", showing ? "true" : "false");
+        var use = chainEl.passToggle.querySelector("use");
+        if (use) use.setAttribute("href", showing ? "#i-eye-off" : "#i-eye");
     }
 
     /** 用户名与密码是否只填了一个（前端即时提示与禁用「可用性验证」）。 */
@@ -2462,6 +2543,7 @@
         chainSetFormError(chainCredentialsMismatch() ? "用户名与密码必须同时填写或同时留空" : "");
         chainUpdateProtocolHint();
         chainUpdateNameError();
+        chainRenderPreview();
         chainUpdateCheckButton();
     }
 
@@ -2477,7 +2559,7 @@
             chainEl.password.value = "";
             chainEl.password.type = "password";
         }
-        if (chainEl.passToggle) chainEl.passToggle.textContent = "显示";
+        if (chainEl.passToggle) chainSyncPassToggle();
         state.chain.checkPassed = false;
         state.chain.verifying = false;
         state.chain.submitting = false;
@@ -2486,6 +2568,7 @@
         chainSetCheckResult(null);
         chainUpdateProtocolHint();
         chainUpdateNameError();
+        chainRenderPreview();
         chainUpdateCheckButton();
     }
 
@@ -2533,6 +2616,7 @@
         state.chain.cmToken += 1;
         state.chain.verifying = false;
         state.chain.cmLoading = false;
+        state.chain.cmLoadFailed = false;
         // 清空 CM 池临时状态：下次打开弹窗切到 CM 标签时重新拉取并验证，避免残留「验证中…」
         state.chain.cmEntries = [];
         state.chain.cmEls = [];
@@ -2543,7 +2627,7 @@
         renderCmRegionOptions([]);
         if (chainEl.cmList) chainEl.cmList.textContent = "";
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "CM 池自动汇总 SOCKS5 / HTTP / HTTPS 三种协议；选择地区后自动验证该地区的代理。";
+            chainEl.cmSummary.textContent = "选择地区后自动验证该地区的代理。";
         }
         if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载后请先在上方选择地区";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
@@ -2551,7 +2635,7 @@
             chainEl.modalBackdrop.classList.remove("is-open");
             window.setTimeout(function () {
                 if (!state.chain.modalOpen && chainEl.modalBackdrop) chainEl.modalBackdrop.hidden = true;
-                // 关闭后把焦点还给「添加链式落地代理」按钮，便于键盘用户继续操作
+                // 关闭后把焦点还给「添加代理」按钮，便于键盘用户继续操作
                 if (!state.chain.modalOpen && chainEl.btnAdd && document.contains(chainEl.btnAdd)) {
                     try { chainEl.btnAdd.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
                 }
@@ -2830,6 +2914,10 @@
             countryCn: countryCn,
             countryEn: typeof item.country_en === "string" ? item.country_en : "",
             country: country,
+            // 上游若给出国家码则记录，缺失时由 country_emoji 反推（见 cmEntryFlagText）
+            countryCode: typeof item.country_code === "string"
+                ? item.country_code
+                : (typeof item.countryCode === "string" ? item.countryCode : ""),
             city: typeof item.city === "string" ? item.city : "",
             regionKey: regionName,
             regionEmoji: countryEmoji.trim(),
@@ -2859,6 +2947,35 @@
 
     function cmEntryCountryText(entry) {
         return entry.countryCn || entry.countryEn || entry.country || entry.city || "未知";
+    }
+
+    /**
+     * 由国旗 emoji（区域指示符 U+1F1E6–U+1F1FF 两两成对）反推两字母国家码。
+     * @param {string} emoji 例如 "🇯🇵"
+     * @returns {string} 例如 "JP"；无法反推返回空串
+     */
+    function cmFlagCodeFromEmoji(emoji) {
+        var text = typeof emoji === "string" ? emoji.trim() : "";
+        if (!text) return "";
+        var code = "";
+        var i = 0;
+        while (i < text.length) {
+            var cp = text.codePointAt(i);
+            if (cp < 0x1F1E6 || cp > 0x1F1FF) return "";
+            code += String.fromCharCode(cp - 0x1F1E6 + 65);
+            i += cp > 0xFFFF ? 2 : 1;
+        }
+        return code.length === 2 ? code : "";
+    }
+
+    /**
+     * CM 条目的双字母国家码（徽标文案）：优先上游可能给出的 code 字段，
+     * 其次由 country_emoji 反推；都取不到返回空串（调用方降级为原 emoji）。
+     */
+    function cmEntryFlagText(entry) {
+        var explicit = String(entry.countryCode || "").replace(/[^A-Za-z]/g, "");
+        if (explicit.length >= 2) return explicit.slice(0, 2).toUpperCase();
+        return cmFlagCodeFromEmoji(entry.countryEmoji);
     }
 
     function cmEntryMaskedProxy(entry) {
@@ -2970,16 +3087,17 @@
         }
         chainEl.cmRegion.disabled = false;
         chainEl.cmRegion.value = "";
+        chainSyncCmRegionUi();
     }
 
-    /** 顶部汇总：共 N 个代理 · M 个地区（说明已汇总三种协议、选择地区后验证）。 */
+    /** 顶部汇总：共 N 个代理 · M 个地区（说明选择地区后自动验证）。 */
     function updateCmSummary(total, regionCount, failedProtocols) {
         if (!chainEl.cmSummary) return;
         if (!total) {
             chainEl.cmSummary.textContent = "共 0 个代理 · 0 个地区";
             return;
         }
-        var text = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 已汇总 SOCKS5 / HTTP / HTTPS，选择地区后自动验证";
+        var text = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 选择地区后自动验证该地区的代理";
         if (failedProtocols && failedProtocols.length) {
             text += "（" + failedProtocols.join(" / ") + " 列表加载失败）";
         }
@@ -2990,6 +3108,21 @@
         if (!chainEl.cmStatus) return;
         var ok = typeof okCount === "number" ? okCount : 0;
         chainEl.cmStatus.textContent = "已验证 " + done + " / " + total + " · 可用 " + ok;
+    }
+
+    /**
+     * 按「是否已选地区」切换 CM 面板显隐：未选地区时只显示引导空态，
+     * 选中地区后显示计数与列表；加载中让列表与状态可见，便于看到加载提示；
+     * 三源全失败时隐藏引导空态、改为显示失败状态文案（此时下拉是禁用的「加载失败」）。
+     */
+    function chainSyncCmRegionUi() {
+        var hasRegion = !!state.chain.cmRegion;
+        var loading = !!state.chain.cmLoading;
+        var loadFailed = !!state.chain.cmLoadFailed;
+        if (chainEl.cmRegion) chainEl.cmRegion.classList.toggle("is-placeholder", !hasRegion);
+        if (chainEl.cmEmpty) chainEl.cmEmpty.hidden = hasRegion || loading || loadFailed;
+        if (chainEl.cmList) chainEl.cmList.hidden = !hasRegion && !loading;
+        if (chainEl.cmStatus) chainEl.cmStatus.hidden = !hasRegion && !loading && !loadFailed;
     }
 
     function updateCmButton(entry, refs) {
@@ -3031,27 +3164,32 @@
         var refs = state.chain.cmEls[entry.index];
         if (!refs) return;
         var status = entry.status || { state: "pending" };
-        var itemClass = "chain-cm-item";
+        var itemClass = "cm-item";
+        var statusCls = "chip cm-state is-muted";
         var statusText = "待验证";
         var title = "尚未验证";
         if (status.state === "testing") {
-            itemClass += " is-testing";
+            itemClass += " is-dim";
+            statusCls = "chip cm-state is-warn";
             statusText = "验证中…";
             title = "正在验证代理可用性";
         } else if (status.state === "ok") {
             itemClass += " is-ok";
+            statusCls = "chip cm-state is-ok";
             statusText = "可用 · " + (Number(status.ms) || 0) + " ms";
             title = "出口 IP " + (status.ip || "未知") + (status.country ? " · " + status.country : "");
         } else if (status.state === "fail") {
-            itemClass += " is-fail";
+            itemClass += " is-dim";
+            statusCls = "chip cm-state is-danger";
             statusText = "不可用";
             title = status.error ? String(status.error) : "代理验证失败";
         }
         setClass(refs.root, itemClass);
         if (refs.status) {
-            refs.status.textContent = statusText;
+            setClass(refs.status, statusCls);
             refs.status.setAttribute("title", title);
         }
+        if (refs.statusText) refs.statusText.textContent = statusText;
         updateCmButton(entry, refs);
         // 「仅显示可用」只用 hidden 隐藏（保留条目 DOM），验证中测出可用即可立即显示
         refs.root.hidden = !!state.chain.cmOnlyUsable && status.state !== "ok";
@@ -3080,7 +3218,7 @@
         }
         if (!hint) {
             hint = document.createElement("p");
-            hint.className = "chain-cm-empty";
+            hint.className = "cm-list-hint";
             state.chain.cmEmptyEl = hint;
             chainEl.cmList.appendChild(hint);
         }
@@ -3105,10 +3243,11 @@
         chainEl.cmList.textContent = "";
         state.chain.cmEls = [];
         state.chain.cmEmptyEl = null;
+        chainSyncCmRegionUi();
         var allEntries = state.chain.cmEntries || [];
         if (!allEntries.length) {
             var empty = document.createElement("p");
-            empty.className = "chain-cm-empty";
+            empty.className = "cm-list-hint";
             empty.textContent = state.chain.cmLoading ? "正在加载代理列表…" : "暂无可展示的代理，点击「重新加载」重试";
             chainEl.cmList.appendChild(empty);
             return;
@@ -3117,7 +3256,7 @@
         var regionKey = state.chain.cmRegion;
         if (!regionKey) {
             var pick = document.createElement("p");
-            pick.className = "chain-cm-empty";
+            pick.className = "cm-list-hint";
             pick.textContent = "请先在上方选择地区，选择后会自动验证该地区的代理";
             chainEl.cmList.appendChild(pick);
             return;
@@ -3128,7 +3267,7 @@
         }
         if (!entries.length) {
             var noRegion = document.createElement("p");
-            noRegion.className = "chain-cm-empty";
+            noRegion.className = "cm-list-hint";
             noRegion.textContent = "该地区暂无可展示的代理";
             chainEl.cmList.appendChild(noRegion);
             return;
@@ -3136,46 +3275,60 @@
         for (var i = 0; i < entries.length; i += 1) {
             var entry = entries[i];
             var item = document.createElement("div");
-            item.className = "chain-cm-item";
+            item.className = "cm-item";
+
+            var flag = document.createElement("span");
+            var flagText = cmEntryFlagText(entry);
+            // 取不到两字母国家码时降级：保留原 emoji，仅换容器字体样式
+            if (flagText) {
+                flag.className = "cm-flag";
+                flag.textContent = flagText;
+            } else {
+                flag.className = "cm-flag is-emoji";
+                flag.textContent = entry.countryEmoji || "🌐";
+            }
+            flag.setAttribute("aria-hidden", "true");
+            item.appendChild(flag);
 
             var main = document.createElement("div");
-            main.className = "chain-cm-main";
+            main.className = "cm-main";
 
             var title = document.createElement("div");
-            title.className = "chain-cm-title";
-            var flag = document.createElement("span");
-            flag.className = "chain-cm-flag";
-            flag.textContent = entry.countryEmoji || "🌐";
-            title.appendChild(flag);
+            title.className = "cm-title";
             var country = document.createElement("span");
-            country.className = "chain-cm-country";
+            country.className = "cm-country";
             country.textContent = cmEntryCountryText(entry);
             title.appendChild(country);
             var protoChip = document.createElement("span");
-            protoChip.className = "chip is-accent";
+            protoChip.className = "cm-proto";
             protoChip.textContent = String(entry.protocol || "").toUpperCase();
             title.appendChild(protoChip);
             var st = document.createElement("span");
-            st.className = "chain-cm-state";
+            st.className = "chip cm-state is-muted";
+            var stDot = document.createElement("span");
+            stDot.className = "chip-dot";
+            st.appendChild(stDot);
+            var stText = document.createElement("span");
+            st.appendChild(stText);
             title.appendChild(st);
             main.appendChild(title);
 
             var proxy = document.createElement("code");
-            proxy.className = "chain-cm-proxy";
+            proxy.className = "cm-proxy";
             proxy.textContent = cmEntryMaskedProxy(entry);
             main.appendChild(proxy);
             item.appendChild(main);
 
             var btn = document.createElement("button");
             btn.type = "button";
-            btn.className = "btn chain-cm-add";
+            btn.className = "btn cm-add";
             btn.textContent = "添加";
             (function (boundEntry, boundBtn) {
                 boundBtn.addEventListener("click", runSafely(function () { return addCmEntry(boundEntry); }));
             })(entry, btn);
             item.appendChild(btn);
 
-            state.chain.cmEls[entry.index] = { root: item, status: st, btn: btn };
+            state.chain.cmEls[entry.index] = { root: item, status: st, statusText: stText, btn: btn };
             chainEl.cmList.appendChild(item);
             updateCmItem(entry, true);
         }
@@ -3188,6 +3341,7 @@
         var token = state.chain.cmToken + 1;
         state.chain.cmToken = token;
         state.chain.cmLoading = true;
+        state.chain.cmLoadFailed = false;
         state.chain.cmEntries = [];
         state.chain.cmEls = [];
         state.chain.cmEmptyEl = null;
@@ -3198,7 +3352,7 @@
         if (chainEl.cmList) chainEl.cmList.textContent = "";
         renderCmList();
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "CM 池正在汇总 SOCKS5 / HTTP / HTTPS 列表；选择地区后自动验证该地区的代理。";
+            chainEl.cmSummary.textContent = "正在汇总代理列表；选择地区后自动验证该地区的代理。";
         }
         if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在加载 CM 代理池（SOCKS5 / HTTP / HTTPS）…";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = true;
@@ -3239,7 +3393,8 @@
         state.chain.cmLoading = false;
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
         if (failed.length === CHAIN_CM_PROTOCOLS.length) {
-            // 三个协议列表全部失败 / 格式非法
+            // 三个协议列表全部失败 / 格式非法：置失败标记后再渲染，避免引导空态与禁用的下拉矛盾
+            state.chain.cmLoadFailed = true;
             renderCmRegionOptions([], "加载失败");
             state.chain.cmRegions = [];
             renderCmList();
@@ -3255,6 +3410,8 @@
         renderCmRegionOptions(regions, regions.length ? "请选择地区" : "暂无地区");
         updateCmSummary(entries.length, regions.length, failed);
         if (!entries.length) {
+            // 三个列表都拉到了但没有任何可解析条目：同样无地区可选，按失败态显示状态文案
+            state.chain.cmLoadFailed = true;
             state.chain.cmRegion = "";
             if (chainEl.cmStatus) chainEl.cmStatus.textContent = "列表为空或没有可解析的代理";
             renderCmList();
@@ -3448,7 +3605,7 @@
                 if (!chainEl.password) return;
                 var showing = chainEl.password.type === "text";
                 chainEl.password.type = showing ? "password" : "text";
-                chainEl.passToggle.textContent = showing ? "显示" : "隐藏";
+                chainSyncPassToggle();
             });
         }
         if (chainEl.btnCheck) chainEl.btnCheck.addEventListener("click", runSafely(onChainVerify));
