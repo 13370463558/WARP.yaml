@@ -283,12 +283,15 @@
     var TOAST_ICON = { ok: "i-check-circle", err: "i-alert-circle", info: "i-info" };
 
     /**
-     * 右下角轻提示（最多同时 3 条，3.2 秒后自动消失）。
-     * @param {string} message
+     * 右下角轻提示（最多同时 3 条，默认 3.2 秒后自动消失）。
+     * options.actionText + options.onAction 可挂一个操作按钮（如排序 / 删除后的「撤销」）。
+     * @param {string} message 文案
      * @param {"ok"|"err"|"info"} [type]
+     * @param {{actionText?: string, onAction?: Function, duration?: number}} [options]
      */
-    function toast(message, type) {
+    function toast(message, type, options) {
         var kind = type === "err" || type === "info" ? type : "ok";
+        var opts = options && typeof options === "object" ? options : {};
         if (!el.toastRegion) return;
 
         var node = document.createElement("div");
@@ -307,18 +310,39 @@
 
         node.appendChild(svg);
         node.appendChild(text);
+
+        var timer = 0;
+        var actionFn = typeof opts.onAction === "function" ? opts.onAction : null;
+        if (opts.actionText && actionFn) {
+            var actionBtn = document.createElement("button");
+            actionBtn.type = "button";
+            actionBtn.className = "toast-action";
+            actionBtn.appendChild(chainIcon("i-undo"));
+            var actionLabel = document.createElement("span");
+            actionLabel.textContent = String(opts.actionText);
+            actionBtn.appendChild(actionLabel);
+            actionBtn.addEventListener("click", function (ev) {
+                if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+                window.clearTimeout(timer);
+                if (node.parentNode) node.parentNode.removeChild(node);
+                actionFn();
+            });
+            node.appendChild(actionBtn);
+        }
+
         el.toastRegion.appendChild(node);
 
         while (el.toastRegion.children.length > 3) {
             el.toastRegion.removeChild(el.toastRegion.firstChild);
         }
 
-        var timer = window.setTimeout(function () {
+        var duration = Number(opts.duration) > 0 ? Number(opts.duration) : 3200;
+        timer = window.setTimeout(function () {
             node.classList.add("is-leaving");
             window.setTimeout(function () {
                 if (node.parentNode) node.parentNode.removeChild(node);
             }, 200);
-        }, 3200);
+        }, duration);
         node.addEventListener("click", function () {
             window.clearTimeout(timer);
             if (node.parentNode) node.parentNode.removeChild(node);
@@ -1971,20 +1995,37 @@
 
     var chainEl = {};
     var chainKeydownBound = false;
-    var chainDragDocBound = false;
+    var chainSortBound = false;
 
-    /* 拖拽排序状态：拖拽中源节点 id / 源卡片元素 / 当前悬停目标 id / 插入位置（before|after） */
-    var chainDrag = { id: "", el: null, overId: "", place: "" };
-    /* 鼠标按下位置落在按钮等控件上：抬手前不允许起拖（避免点按钮误触发拖拽） */
-    var chainHoldControl = false;
+    /* 拖拽排序（Pointer Events）：长按提起阈值 / 位移阈值 / 贴边自动滚动 / 浮卡避让 */
+    var CHAIN_HOLD_MS = 420;
+    var CHAIN_MOUSE_SLOP = 5;
+    var CHAIN_TOUCH_SLOP = 10;
+    var CHAIN_AUTOSCROLL_EDGE = 76;
+    var CHAIN_AUTOSCROLL_STEP = 16;
+    var CHAIN_GHOST_OFFSET = 28;
+    var CHAIN_FLIP_MS = 200;
+
+    /* 按压态：{pointerId, id, mode(mouse|touch), x0, y0, card, timer} */
+    var chainPress = null;
+    /* 拖拽态：{id, fromIndex, slot, mode(mouse|touch|long|keyboard), pointerId, ghost, ox, oy, lastX, lastY, card, slotEl} */
+    var chainDragState = null;
+    var chainAutoScrollRaf = 0;
+    var chainAnnounceTimer = 0;
 
     /** 缓存链式管理相关 DOM（脚本位于 body 尾部，调用时节点已存在）。 */
     function cacheChainEls() {
         chainEl = {
             panel: $("chain-panel"),
+            meta: $("chain-meta"),
             summary: $("chain-summary"),
             list: $("chain-list"),
             empty: $("chain-empty"),
+            sortHud: $("sort-hud"),
+            hudName: $("hud-name"),
+            hudPos: $("hud-pos"),
+            hudHint: $("hud-hint"),
+            srLive: $("chain-sr-live"),
             btnAdd: $("btn-chain-add"),
             btnTestAll: $("btn-chain-test-all"),
             modalBackdrop: $("chain-modal-backdrop"),
@@ -2052,8 +2093,8 @@
         if (state.chain.enabled) return;
         state.chain.enabled = true;
         if (chainEl.panel) chainEl.panel.hidden = false;
-        // 列表到位前先按空态展示：摘要先隐藏，避免与 #chain-empty 出现两句同义文案
-        if (chainEl.summary) chainEl.summary.hidden = true;
+        // 列表到位前先按空态展示：摘要行整行隐藏，避免与 #chain-empty 出现两句同义文案
+        if (chainEl.meta) chainEl.meta.hidden = true;
         log("已启用链式管理（后端版本 " + (state.chain.version || "未知") + "）", "info");
         loadChainList();
     }
@@ -2104,7 +2145,10 @@
                 ms: Number(st.ms) || 0,
                 error: "",
                 ip: typeof st.ip === "string" ? st.ip : "",
-                country: typeof st.country === "string" ? st.country : ""
+                country: typeof st.country === "string" ? st.country : "",
+                /* 旧缓存条目没有 geo 字段：缺失按空串处理，卡片自动降级为「只有 IP」 */
+                countryCode: typeof st.countryCode === "string" ? st.countryCode : "",
+                city: typeof st.city === "string" ? st.city : ""
             };
         }
         if (st.state === "fail") {
@@ -2126,7 +2170,9 @@
                     ms: Number(status.ms) || 0,
                     error: "",
                     ip: status.ip ? String(status.ip) : "",
-                    country: status.country ? String(status.country) : ""
+                    country: status.country ? String(status.country) : "",
+                    countryCode: status.countryCode ? String(status.countryCode) : "",
+                    city: status.city ? String(status.city) : ""
                 }
             };
         } else {
@@ -2156,55 +2202,222 @@
         return null;
     }
 
-    /** 卡片地址文案：协议://host:port（host 为 IPv6 时补方括号）。 */
-    function chainAddressText(node) {
-        var host = String(node && node.host ? node.host : "");
-        if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") host = "[" + host + "]";
-        var protocol = String(node && node.protocol ? node.protocol : "").toLowerCase();
-        return (protocol ? protocol + "://" : "") + host + ":" + String(node && node.port ? node.port : "");
-    }
-
+    /**
+     * 节点测试状态 → 展示信息（供状态 chip、aria-label、title 共用）。
+     * 语义约定：ms 是 Cloudflare 边缘节点到代理的探测耗时，只表示可用性，不代表实际速度。
+     * @param {object} node 链式节点
+     */
     function chainStatusInfo(node) {
         var st = node && node.id ? state.chain.statuses[node.id] : null;
-        if (!st) return { state: "idle", text: "未测", cls: "is-muted", full: "尚未测试" };
+        if (!st || st.state === "idle") {
+            return { state: "idle", text: "未测试", cls: "is-muted", full: "尚未测试" };
+        }
         if (st.state === "testing") {
             var attempt = Number(st.attempt) || 0;
-            if (attempt > 1) {
-                return {
-                    state: "testing",
-                    text: "测试中（" + attempt + "/" + CHAIN_TEST_MAX_ATTEMPTS + "）…",
-                    cls: "is-warn",
-                    full: "正在验证代理可用性（第 " + attempt + "/" + CHAIN_TEST_MAX_ATTEMPTS + " 次尝试）"
-                };
-            }
-            return { state: "testing", text: "测试中…", cls: "is-warn", full: "正在验证代理可用性" };
+            var retryFull = attempt > 1
+                ? "正在验证代理可用性（第 " + attempt + "/" + CHAIN_TEST_MAX_ATTEMPTS + " 次尝试）"
+                : "正在验证代理可用性";
+            return { state: "testing", text: "测试中…", cls: "is-warn", full: retryFull, spin: true };
         }
         if (st.state === "ok") {
             var ms = Number(st.ms) || 0;
-            var full = "可用 · " + ms + " ms" + (st.ip ? " · 出口 IP " + st.ip : "") + (st.country ? " · " + st.country : "");
-            return { state: "ok", text: "可用 · " + ms + " ms", cls: "is-ok", full: full };
+            var geoParts = [];
+            if (st.country) geoParts.push(String(st.country));
+            if (st.city) geoParts.push(String(st.city));
+            var geoText = geoParts.join(" · ");
+            var ipPart = st.ip
+                ? " · 落地 IP " + String(st.ip) + (geoText ? "（" + geoText + "）" : "")
+                : "";
+            return {
+                state: "ok",
+                text: "可用 · " + ms + " ms",
+                cls: "is-ok",
+                full: "可用 · " + ms + " 毫秒" + ipPart
+                    + "（Cloudflare 边缘节点到代理的探测耗时，仅表示可用，不代表实际速度）"
+            };
         }
         var reason = st.error ? String(st.error) : "验证失败";
-        var shortReason = reason.length > 60 ? reason.slice(0, 60) + "…" : reason;
-        return { state: "fail", text: "不可用 · " + shortReason, cls: "is-danger", full: reason };
+        /* 卡片 chip 只写「不可用」，完整原因交给 title / aria-label，避免撑宽标签行 */
+        return { state: "fail", text: "不可用", cls: "is-danger", full: "不可用：" + reason };
     }
 
+    /** 卡片读屏文案：位次 + 名称 + 状态全文 + 键盘排序提示。 */
+    function chainCardAria(node, index) {
+        var info = chainStatusInfo(node);
+        var pos = (typeof index === "number" && index >= 0 ? index : 0) + 1;
+        return "第 " + pos + " 位 " + (node && node.name ? node.name : "") + "，" + info.full
+            + "。按空格或回车提起并调整顺序";
+    }
+
+    /**
+     * 落地 IP 胶囊（点击复制）。
+     * @param {string} ip /api/check 返回的落地出口 IP
+     * @returns {HTMLElement}
+     */
+    function chainIpPill(ip) {
+        var text = String(ip || "");
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ip-pill";
+        btn.setAttribute("data-act", "copy-ip");
+        btn.setAttribute("data-ip", text);
+        btn.setAttribute("title", "点击复制落地 IP");
+        btn.setAttribute("aria-label", "复制落地 IP " + text);
+        var key = document.createElement("span");
+        key.className = "ip-pill-k";
+        key.textContent = "落地 IP";
+        btn.appendChild(key);
+        var val = document.createElement("code");
+        val.className = "ip-pill-v";
+        val.textContent = text;
+        btn.appendChild(val);
+        var icon = chainIcon("i-copy");
+        icon.setAttribute("class", "icon ip-pill-copy");
+        btn.appendChild(icon);
+        btn.addEventListener("click", function () { chainCopyIp(btn); });
+        return btn;
+    }
+
+    /** 落地地区徽标：[countryCode] 城市；三项全缺时返回 null（不占位）。 */
+    function chainGeoNode(st) {
+        if (!st) return null;
+        if (!st.countryCode && !st.city && !st.country) return null;
+        var wrap = document.createElement("span");
+        wrap.className = "ip-geo";
+        var titleParts = [];
+        if (st.country) titleParts.push(String(st.country));
+        if (st.city) titleParts.push(String(st.city));
+        var title = titleParts.join(" · ") + (st.countryCode ? "（" + String(st.countryCode) + "）" : "");
+        wrap.setAttribute("title", title);
+        if (st.countryCode) {
+            var cc = document.createElement("span");
+            cc.className = "geo-cc";
+            cc.textContent = String(st.countryCode);
+            wrap.appendChild(cc);
+        }
+        var city = document.createElement("span");
+        city.className = "geo-city";
+        city.textContent = String(st.city || st.country || "");
+        wrap.appendChild(city);
+        return wrap;
+    }
+
+    /**
+     * 落地 IP 行（链式卡片 / CM 条目共用）：可用且有 ip → 胶囊；其余按状态给占位文案。
+     * @param {HTMLElement} wrap 容器（会被清空后重建）
+     * @param {object|null} st 测试状态
+     * @param {string} [pendingText] 未测试 / 待验证时的占位文案
+     */
+    function chainFillIpLine(wrap, st, pendingText) {
+        if (!wrap) return;
+        wrap.textContent = "";
+        var phase = st && st.state ? String(st.state) : "idle";
+        if (phase === "ok" && st && st.ip) {
+            wrap.appendChild(chainIpPill(st.ip));
+            return;
+        }
+        if (phase === "testing") {
+            var testing = document.createElement("span");
+            testing.className = "ip-empty";
+            var spin = document.createElement("span");
+            spin.className = "chip-spin";
+            spin.setAttribute("aria-hidden", "true");
+            testing.appendChild(spin);
+            var testingText = document.createElement("span");
+            testingText.textContent = "正在获取落地 IP…";
+            testing.appendChild(testingText);
+            wrap.appendChild(testing);
+            return;
+        }
+        if (phase === "fail" || phase === "ok") {
+            var fail = document.createElement("span");
+            fail.className = "ip-empty is-fail";
+            fail.setAttribute("title", st && st.error ? String(st.error) : "验证失败");
+            fail.textContent = "未获取到落地 IP";
+            wrap.appendChild(fail);
+            return;
+        }
+        var idle = document.createElement("span");
+        idle.className = "ip-empty";
+        idle.textContent = pendingText || "未测试 · 暂无落地 IP";
+        wrap.appendChild(idle);
+    }
+
+    /**
+     * 卡片第二行：落地 IP 胶囊（+ 地区徽标）；未测试 / 测试中 / 不可用给三态占位。
+     * @param {HTMLElement} wrap .chain-card-meta 容器（会被清空后重建）
+     * @param {object} node 链式节点
+     */
+    function chainFillCardMeta(wrap, node) {
+        if (!wrap) return;
+        var st = node && node.id ? state.chain.statuses[node.id] : null;
+        chainFillIpLine(wrap, st);
+        if (st && st.state === "ok" && st.ip) {
+            var geo = chainGeoNode(st);
+            if (geo) wrap.appendChild(geo);
+        }
+    }
+
+    /** 点击落地 IP 胶囊：复制到剪贴板并给出「已复制」反馈（剪贴板不可用也不报错）。 */
+    function chainCopyIp(btn) {
+        if (!btn) return;
+        var ip = btn.getAttribute("data-ip") || "";
+        if (!ip) return;
+        try {
+            if (typeof navigator !== "undefined" && navigator && navigator.clipboard && navigator.clipboard.writeText) {
+                var pr = navigator.clipboard.writeText(ip);
+                if (pr && typeof pr.catch === "function") pr.catch(function () { /* 剪贴板不可用时仍给出复制反馈 */ });
+            }
+        } catch (e) {
+            /* 忽略：权限被拒 / 非安全上下文 */
+        }
+        if (btn.classList) btn.classList.add("is-copied");
+        var key = null;
+        var use = null;
+        try {
+            key = typeof btn.querySelector === "function" ? btn.querySelector(".ip-pill-k") : null;
+            use = typeof btn.querySelector === "function" ? btn.querySelector("use") : null;
+        } catch (e) {
+            key = null;
+            use = null;
+        }
+        if (key) key.textContent = "已复制";
+        if (use) use.setAttribute("href", "#i-check");
+        if (btn._chainCopyTimer) window.clearTimeout(btn._chainCopyTimer);
+        btn._chainCopyTimer = window.setTimeout(function () {
+            if (btn.classList) btn.classList.remove("is-copied");
+            if (key) key.textContent = "落地 IP";
+            if (use) use.setAttribute("href", "#i-copy");
+        }, 1800);
+        toast("已复制落地 IP " + ip, "ok");
+    }
+
+    /** 单张卡片的局部刷新：状态 chip / 落地 IP 行 / 按钮可用性 / 读屏文案。 */
     function updateChainItem(node) {
-        var refs = node && node.id ? state.chain.itemEls[node.id] : null;
+        if (!node || !node.id) return;
+        var refs = state.chain.itemEls[node.id];
         if (!refs) return;
         var info = chainStatusInfo(node);
         if (refs.status) {
             setClass(refs.status, "chip chain-status " + info.cls);
             refs.status.setAttribute("title", info.full);
+            refs.status.setAttribute("aria-label", info.full);
+            /* 状态图标可能是圆点或 spinner：整组重建保证切换干净 */
+            refs.status.textContent = "";
+            var lead = document.createElement("span");
+            lead.className = info.spin ? "chip-spin" : "chip-dot";
+            lead.setAttribute("aria-hidden", "true");
+            refs.status.appendChild(lead);
+            refs.status.appendChild(refs.statusText);
         }
         if (refs.statusText) refs.statusText.textContent = info.text;
+        chainFillCardMeta(refs.meta, node);
         var busy = info.state === "testing";
         if (refs.btnTest) refs.btnTest.disabled = busy || state.chain.testingAll;
         if (refs.btnDel) refs.btnDel.disabled = busy;
         if (refs.root) {
-            /* 测试中 / 已有测试批次在跑 / 正在保存顺序时禁止起拖 */
-            var draggable = !busy && !state.chain.testingAll && !state.chain.reordering;
-            refs.root.setAttribute("draggable", draggable ? "true" : "false");
+            var index = chainIndexOfNodeId(node.id);
+            refs.root.setAttribute("aria-label", chainCardAria(node, index));
         }
     }
 
@@ -2213,11 +2426,13 @@
         var nodes = state.chain.nodes;
         var total = nodes.length;
         if (!total) {
-            // 空态由 #chain-empty 承载（图标 + 标题 + 描述），摘要隐藏以避免两句同义文案叠加
+            // 空态由 #chain-empty 承载（图标 + 标题 + 描述），摘要整行隐藏以避免两句同义文案叠加
+            if (chainEl.meta) chainEl.meta.hidden = true;
             chainEl.summary.hidden = true;
             chainEl.summary.textContent = "尚未添加链式落地节点";
             return;
         }
+        if (chainEl.meta) chainEl.meta.hidden = false;
         chainEl.summary.hidden = false;
         var tested = 0;
         var ok = 0;
@@ -2234,7 +2449,7 @@
         chainEl.summary.textContent = text;
     }
 
-    /* ---------- 拖拽排序 ---------- */
+    /* ---------- 拖拽排序（Pointer Events：长按提起 / 鼠标位移 / 键盘 / FLIP / 落位槽 / HUD） ---------- */
 
     /** 事件目标是否落在按钮 / 链接 / 表单控件上（这些位置按下时不允许起拖）。 */
     function chainIsControlTarget(target) {
@@ -2245,179 +2460,871 @@
         return false;
     }
 
-    /** 拖拽手柄：内联 2×3 圆点（不依赖 sprite，颜色继承 currentColor）。 */
+    /** 拖拽手柄：sprite 图标 i-grip（6 点，颜色继承 currentColor）。 */
     function chainDragHandle() {
         var wrap = document.createElement("span");
         wrap.className = "chain-drag";
         wrap.setAttribute("aria-hidden", "true");
-        wrap.setAttribute("title", "拖拽调整排序");
+        wrap.setAttribute("title", "按住拖动调整顺序");
         var svg = document.createElementNS(SVG_NS, "svg");
-        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("viewBox", "0 0 24 24");
         svg.setAttribute("aria-hidden", "true");
-        var points = [[5, 4], [11, 4], [5, 8], [11, 8], [5, 12], [11, 12]];
-        for (var i = 0; i < points.length; i += 1) {
-            var dot = document.createElementNS(SVG_NS, "circle");
-            dot.setAttribute("cx", String(points[i][0]));
-            dot.setAttribute("cy", String(points[i][1]));
-            dot.setAttribute("r", "1.35");
-            svg.appendChild(dot);
-        }
+        var use = document.createElementNS(SVG_NS, "use");
+        use.setAttribute("href", "#i-grip");
+        svg.appendChild(use);
         wrap.appendChild(svg);
         return wrap;
     }
 
-    /** 按指针相对目标卡片中线位置判定插前 / 插后（无法测量时按插后处理）。 */
-    function chainCardPlace(item, ev) {
+    /** 节点在 state.chain.nodes 中的下标；找不到返回 -1。 */
+    function chainIndexOfNodeId(id) {
+        var nodes = Array.isArray(state.chain.nodes) ? state.chain.nodes : [];
+        for (var i = 0; i < nodes.length; i += 1) {
+            if (nodes[i] && nodes[i].id === id) return i;
+        }
+        return -1;
+    }
+
+    /** 按 data-chain-id 找卡片元素。 */
+    function chainCardElById(id) {
+        if (!chainEl.list || !id || typeof chainEl.list.querySelector !== "function") return null;
+        var safe = String(id).replace(/["\\]/g, "");
+        return chainEl.list.querySelector('.chain-card[data-chain-id="' + safe + '"]');
+    }
+
+    /** 列表里当前可见的卡片（排除被拖走的隐藏卡片与落位槽）。 */
+    function chainVisibleCards() {
+        var out = [];
+        if (!chainEl.list) return out;
+        var kids = chainEl.list.children || [];
+        for (var i = 0; i < kids.length; i += 1) {
+            var node = kids[i];
+            if (!node || node.hidden) continue;
+            var isCard = node.classList && typeof node.classList.contains === "function"
+                ? node.classList.contains("chain-card")
+                : String(node.className || "").indexOf("chain-card") >= 0;
+            if (!isCard) continue;
+            if (typeof node.getAttribute !== "function" || !node.getAttribute("data-chain-id")) continue;
+            out.push(node);
+        }
+        return out;
+    }
+
+    /**
+     * 布局坐标（视口坐标系）：offsetLeft/offsetTop 不含 CSS transform，
+     * 避免 FLIP 动画进行中读到「动画中间位置」而误判落点。
+     */
+    function chainLayoutRect(el) {
+        if (!el || !chainEl.list) return null;
+        var baseLeft = 0;
+        var baseTop = 0;
         try {
-            var rect = item && typeof item.getBoundingClientRect === "function" ? item.getBoundingClientRect() : null;
-            if (rect && isFinite(rect.top) && isFinite(rect.height) && rect.height > 0) {
-                var y = ev && typeof ev.clientY === "number" ? ev.clientY : rect.top;
-                return y < rect.top + rect.height / 2 ? "before" : "after";
+            var lr = typeof chainEl.list.getBoundingClientRect === "function" ? chainEl.list.getBoundingClientRect() : null;
+            if (lr) {
+                baseLeft = Number(lr.left) || 0;
+                baseTop = Number(lr.top) || 0;
             }
         } catch (e) {
-            /* 测量失败 → 按插后处理 */
+            baseLeft = 0;
+            baseTop = 0;
         }
-        return "after";
+        var left = baseLeft + (Number(el.offsetLeft) || 0);
+        var top = baseTop + (Number(el.offsetTop) || 0);
+        var width = Number(el.offsetWidth) || 0;
+        var height = Number(el.offsetHeight) || 0;
+        return { left: left, top: top, width: width, height: height, right: left + width, bottom: top + height };
     }
 
-    /** 清除全部卡片上的插入位置提示样式。 */
-    function chainClearDropHints() {
-        for (var id in state.chain.itemEls) {
-            if (!Object.prototype.hasOwnProperty.call(state.chain.itemEls, id)) continue;
-            var refs = state.chain.itemEls[id];
-            if (refs && refs.root && refs.root.classList) {
-                refs.root.classList.remove("is-drop-before");
-                refs.root.classList.remove("is-drop-after");
-            }
+    function chainCaptureRects() {
+        var map = {};
+        var cards = chainVisibleCards();
+        for (var i = 0; i < cards.length; i += 1) {
+            var id = cards[i].getAttribute("data-chain-id");
+            if (!id) continue;
+            map[id] = chainLayoutRect(cards[i]);
         }
-        chainDrag.overId = "";
-        chainDrag.place = "";
+        return map;
     }
 
-    /** 在目标卡片上显示插入位置提示（before / after）；同一目标重复调用不重复改样式。 */
-    function chainSetDropHint(targetId, place) {
-        var nextPlace = place === "before" ? "before" : "after";
-        if (chainDrag.overId === targetId && chainDrag.place === nextPlace) return;
-        chainClearDropHints();
-        if (!targetId) return;
-        chainDrag.overId = targetId;
-        chainDrag.place = nextPlace;
-        var refs = state.chain.itemEls[targetId];
-        if (refs && refs.root && refs.root.classList) {
-            refs.root.classList.add(nextPlace === "before" ? "is-drop-before" : "is-drop-after");
-        }
-    }
-
-    /** 结束拖拽：清除「拖拽中」与插入位置提示样式，复位全部拖拽状态。 */
-    function chainEndDrag() {
-        var dragging = chainDrag.el;
-        if (dragging && dragging.classList) dragging.classList.remove("is-dragging");
-        chainClearDropHints();
-        chainDrag.id = "";
-        chainDrag.el = null;
-        chainHoldControl = false;
-    }
-
-    function chainBeginDrag(node, item, ev) {
-        if (!node || !node.id || !item) return;
-        chainDrag.id = node.id;
-        chainDrag.el = item;
-        chainDrag.overId = "";
-        chainDrag.place = "";
-        if (item.classList) item.classList.add("is-dragging");
-        if (ev && ev.dataTransfer) {
-            try {
-                ev.dataTransfer.effectAllowed = "move";
-                ev.dataTransfer.setData("text/plain", String(node.id));
-            } catch (e) {
-                /* 某些实现 dataTransfer 只读：忽略，不影响本页内拖拽 */
-            }
-        }
-    }
-
-    function chainHandleDragOver(node, item, ev) {
-        if (!chainDrag.id || !state.chain.enabled) return;
-        if (state.chain.testingAll || state.chain.reordering) return;
-        if (ev && ev.preventDefault) ev.preventDefault();
-        if (node && node.id === chainDrag.id) {
-            /* 拖回自身：不显示插入提示（放回时视为无变化） */
-            chainClearDropHints();
-            return;
-        }
-        if (ev && ev.dataTransfer) {
-            try {
-                ev.dataTransfer.dropEffect = "move";
-            } catch (e) {
-                /* 只读 dataTransfer：忽略 */
-            }
-        }
-        chainSetDropHint(node ? node.id : "", chainCardPlace(item, ev));
-    }
-
-    function chainHandleDragLeave(node, item, ev) {
-        if (!chainDrag.id) return;
-        if (ev && ev.relatedTarget && item && typeof item.contains === "function" && item.contains(ev.relatedTarget)) return;
-        if (node && chainDrag.overId === node.id) chainClearDropHints();
-    }
-
-    function chainHandleDrop(node, item, ev) {
-        if (ev && ev.preventDefault) ev.preventDefault();
-        if (!chainDrag.id) return;
-        var dragId = chainDrag.id;
-        var targetId = node ? node.id : "";
-        var place = chainDrag.overId === targetId && chainDrag.place
-            ? chainDrag.place
-            : chainCardPlace(item, ev);
-        chainEndDrag();
-        if (!dragId || !targetId || dragId === targetId) return;
-        if (state.chain.testingAll || state.chain.reordering) return;
-        chainMoveNode(dragId, targetId, place);
-    }
-
-    /** 本地把 dragId 移到 targetId 前 / 后（其余节点相对顺序不变），顺序有变化才提交保存。 */
-    function chainMoveNode(dragId, targetId, place) {
-        if (!dragId || !targetId || dragId === targetId) return;
-        if (state.chain.testingAll || state.chain.reordering) return;
-        var prevNodes = Array.isArray(state.chain.nodes) ? state.chain.nodes.slice() : [];
-        if (prevNodes.length < 2) return;
-        var moved = null;
-        var rest = [];
-        for (var i = 0; i < prevNodes.length; i += 1) {
-            var node = prevNodes[i];
-            if (!node || !node.id) continue;
-            if (node.id === dragId) moved = node;
-            else rest.push(node);
-        }
-        if (!moved) return;
-        var targetIndex = -1;
-        for (var j = 0; j < rest.length; j += 1) {
-            if (rest[j].id === targetId) {
-                targetIndex = j;
-                break;
-            }
-        }
-        if (targetIndex < 0) return;
-        rest.splice(place === "before" ? targetIndex : targetIndex + 1, 0, moved);
-        var unchanged = rest.length === prevNodes.length;
-        if (unchanged) {
-            for (var k = 0; k < rest.length; k += 1) {
-                if (!prevNodes[k] || rest[k].id !== prevNodes[k].id) {
-                    unchanged = false;
-                    break;
+    /** FLIP 让位动画：位移差用 transform 补间，200ms cubic-bezier(.2,.8,.2,1)。 */
+    function chainPlayFlip(first) {
+        if (!first || chainReduceMotion()) return;
+        var cards = chainVisibleCards();
+        for (var i = 0; i < cards.length; i += 1) {
+            var el = cards[i];
+            var prev = first[el.getAttribute("data-chain-id")];
+            if (!prev) continue;
+            var now = chainLayoutRect(el);
+            if (!now) continue;
+            var dx = Math.round(prev.left - now.left);
+            var dy = Math.round(prev.top - now.top);
+            if (!dx && !dy) continue;
+            if (typeof el.animate === "function") {
+                try {
+                    el.animate(
+                        [{ transform: "translate(" + dx + "px," + dy + "px)" }, { transform: "translate(0,0)" }],
+                        { duration: CHAIN_FLIP_MS, easing: "cubic-bezier(.2,.8,.2,1)" }
+                    );
+                } catch (e) {
+                    /* 动画不可用：直接落在新位置 */
                 }
             }
         }
-        if (unchanged) return;
-        chainCommitOrder(prevNodes, rest);
+    }
+
+    /** 列表网格列数（桩环境 / 取值失败一律按单列处理）。 */
+    function chainGridCols() {
+        try {
+            if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") return 1;
+            var gtc = window.getComputedStyle(chainEl.list).gridTemplateColumns || "";
+            var parts = String(gtc).split(" ").filter(function (t) { return t && t !== "none"; });
+            return Math.max(1, parts.length);
+        } catch (e) {
+            return 1;
+        }
+    }
+
+    function chainSlotIndexOf(items, id) {
+        for (var i = 0; i < items.length; i += 1) {
+            if (items[i].id === id) return i;
+        }
+        return 0;
+    }
+
+    /**
+     * 按指针位置算落位槽下标（其余卡片序列中的插入位置）。
+     * 行优先分组：单列按纵向中线（上半插前 / 下半插后）；多列行内按横向中线。
+     * @param {number} x 视口坐标 X
+     * @param {number} y 视口坐标 Y
+     * @returns {number} 插入下标
+     */
+    function chainComputeSlot(x, y) {
+        var cards = chainVisibleCards();
+        if (!cards.length) return 0;
+        var items = [];
+        for (var c = 0; c < cards.length; c += 1) {
+            var rect = chainLayoutRect(cards[c]);
+            if (!rect) continue;
+            items.push({ id: cards[c].getAttribute("data-chain-id"), r: rect });
+        }
+        if (!items.length) return 0;
+        var rows = [];
+        for (var i = 0; i < items.length; i += 1) {
+            var it = items[i];
+            var tol = Math.min(24, it.r.height * 0.4);
+            var row = null;
+            for (var k = 0; k < rows.length; k += 1) {
+                if (Math.abs(rows[k].top - it.r.top) < tol) {
+                    row = rows[k];
+                    break;
+                }
+            }
+            if (!row) {
+                row = { top: it.r.top, bottom: it.r.bottom, items: [] };
+                rows.push(row);
+            }
+            row.top = Math.min(row.top, it.r.top);
+            row.bottom = Math.max(row.bottom, it.r.bottom);
+            row.items.push(it);
+        }
+        rows.sort(function (a, b) { return a.top - b.top; });
+        for (var g = 0; g < rows.length; g += 1) {
+            rows[g].items.sort(function (a, b) { return a.r.left - b.r.left; });
+        }
+        var firstRow = rows[0];
+        var lastRow = rows[rows.length - 1];
+        if (y < firstRow.top - 6) return 0;
+        if (y > lastRow.bottom + 6) return items.length;
+        var targetRow = null;
+        for (var t = 0; t < rows.length; t += 1) {
+            if (y >= rows[t].top && y <= rows[t].bottom) {
+                targetRow = rows[t];
+                break;
+            }
+        }
+        if (!targetRow) {
+            var best = rows[0];
+            var bestDist = Infinity;
+            for (var b = 0; b < rows.length; b += 1) {
+                var dist = y < rows[b].top ? rows[b].top - y : (y > rows[b].bottom ? y - rows[b].bottom : 0);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = rows[b];
+                }
+            }
+            targetRow = best;
+        }
+        if (chainGridCols() === 1) {
+            var only = targetRow.items[0];
+            if (!only) return 0;
+            var onlyIdx = chainSlotIndexOf(items, only.id);
+            return y < only.r.top + only.r.height / 2 ? onlyIdx : onlyIdx + 1;
+        }
+        for (var m = 0; m < targetRow.items.length; m += 1) {
+            var cur = targetRow.items[m];
+            if (x < cur.r.left + cur.r.width / 2) return chainSlotIndexOf(items, cur.id);
+        }
+        var lastItem = targetRow.items[targetRow.items.length - 1];
+        if (!lastItem) return items.length;
+        return chainSlotIndexOf(items, lastItem.id) + 1;
+    }
+
+    /** 落位槽内容：键盘模式「原位 / 移到 第 N 位 ↑ ↓」，鼠标触屏「放到这里 第 N 位 / 原位 · 松开放回此处」。 */
+    function chainFillSlot(slotEl) {
+        var d = chainDragState;
+        if (!slotEl || !d) return;
+        slotEl.textContent = "";
+        var isHome = d.slot === d.fromIndex;
+        var posLabel = "第 " + (d.slot + 1) + " 位";
+        if (d.mode === "keyboard") {
+            slotEl.className = "drop-slot" + (isHome ? " is-home" : "");
+            var kLabel = document.createElement("span");
+            kLabel.className = "slot-label";
+            kLabel.textContent = isHome ? "原位" : "移到";
+            slotEl.appendChild(kLabel);
+            if (!isHome) {
+                var kPos = document.createElement("b");
+                kPos.textContent = posLabel;
+                slotEl.appendChild(kPos);
+            }
+            var keys = document.createElement("span");
+            keys.className = "slot-keys";
+            var up = document.createElement("kbd");
+            up.textContent = "↑";
+            var down = document.createElement("kbd");
+            down.textContent = "↓";
+            keys.appendChild(up);
+            keys.appendChild(down);
+            slotEl.appendChild(keys);
+            return;
+        }
+        if (isHome) {
+            slotEl.className = "drop-slot is-home";
+            var homeLabel = document.createElement("span");
+            homeLabel.className = "slot-label";
+            homeLabel.textContent = "原位 · 松开放回此处";
+            slotEl.appendChild(homeLabel);
+            return;
+        }
+        slotEl.className = "drop-slot";
+        slotEl.appendChild(chainIcon("i-drop"));
+        var label = document.createElement("span");
+        label.className = "slot-label";
+        label.textContent = "放到这里";
+        slotEl.appendChild(label);
+        var pos = document.createElement("b");
+        pos.textContent = posLabel;
+        slotEl.appendChild(pos);
+    }
+
+    /** 把落位槽插到列表网格里对应位置（被拖卡片此时已隐藏，槽位即预览位次）。 */
+    function chainPositionSlot() {
+        var d = chainDragState;
+        if (!d || !d.slotEl || !chainEl.list) return;
+        var others = chainVisibleCards();
+        var ref = d.slot >= 0 && d.slot < others.length ? others[d.slot] : null;
+        if (ref && ref.parentNode === chainEl.list && typeof chainEl.list.insertBefore === "function") {
+            chainEl.list.insertBefore(d.slotEl, ref);
+        } else {
+            chainEl.list.appendChild(d.slotEl);
+        }
+    }
+
+    function chainCreateSlot() {
+        var d = chainDragState;
+        if (!d) return;
+        if (!d.slotEl) {
+            d.slotEl = document.createElement("div");
+            d.slotEl.className = "drop-slot";
+            d.slotEl.setAttribute("aria-hidden", "true");
+        }
+        chainFillSlot(d.slotEl);
+        chainPositionSlot();
+    }
+
+    /** 切换落位槽：记录旧布局 → 换位 → FLIP 让位 → 更新 HUD / 播报。 */
+    function chainApplySlot(slot) {
+        var d = chainDragState;
+        if (!d) return;
+        var count = Array.isArray(state.chain.nodes) ? state.chain.nodes.length : 1;
+        var max = Math.max(0, count - 1);
+        var next = Math.max(0, Math.min(max, Number(slot) || 0));
+        if (next === d.slot) return;
+        var first = chainCaptureRects();
+        d.slot = next;
+        chainFillSlot(d.slotEl);
+        chainPositionSlot();
+        chainPlayFlip(first);
+        chainUpdateHud();
+        chainAnnounce("第 " + (next + 1) + " 位" + (next === d.fromIndex ? "，原位" : ""));
+    }
+
+    function chainUpdateSlotFromPointer(x, y) {
+        if (!chainDragState) return;
+        chainApplySlot(chainComputeSlot(x, y));
+    }
+
+    /** 浮卡跟随指针 / 手指（触屏时卡片底边在触点上方 28px）。 */
+    function chainMoveGhost(x, y) {
+        var d = chainDragState;
+        if (!d || !d.ghost) return;
+        var gx = x - d.ox;
+        var gy = y - d.oy;
+        try {
+            d.ghost.style.transform = "translate3d(" + gx + "px," + gy + "px,0) rotate(1.2deg) scale(1.02)";
+        } catch (e) {
+            /* 忽略 */
+        }
+    }
+
+    /* ---------- 环境能力（桩 / 老浏览器一律降级，不抛错） ---------- */
+
+    function chainRequestFrame(fn) {
+        try {
+            if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+                return window.requestAnimationFrame(fn);
+            }
+        } catch (e) {
+            /* 忽略 */
+        }
+        return 0;
+    }
+
+    function chainCancelFrame(handle) {
+        try {
+            if (handle && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+                window.cancelAnimationFrame(handle);
+            }
+        } catch (e) {
+            /* 忽略 */
+        }
+    }
+
+    function chainReduceMotion() {
+        try {
+            return !!(typeof window !== "undefined" && typeof window.matchMedia === "function"
+                && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function chainVibrate(ms) {
+        try {
+            if (typeof navigator !== "undefined" && navigator && typeof navigator.vibrate === "function") {
+                navigator.vibrate(ms);
+            }
+        } catch (e) {
+            /* 不支持震动的环境 */
+        }
+    }
+
+    function chainSetRootVar(name, value) {
+        try {
+            var root = document.documentElement;
+            if (root && root.style && typeof root.style.setProperty === "function") root.style.setProperty(name, value);
+        } catch (e) {
+            /* 忽略 */
+        }
+    }
+
+    function chainClearRootVar(name) {
+        try {
+            var root = document.documentElement;
+            if (root && root.style && typeof root.style.removeProperty === "function") root.style.removeProperty(name);
+        } catch (e) {
+            /* 忽略 */
+        }
+    }
+
+    /** 贴边自动滚动：距视口上下边 76px 内每帧最多滚 16px，并重算落点。 */
+    function chainAutoScrollTick() {
+        var d = chainDragState;
+        if (!d || d.mode === "keyboard") {
+            chainAutoScrollRaf = 0;
+            return;
+        }
+        var y = d.lastY;
+        var h = Number(window.innerHeight) || 0;
+        var dy = 0;
+        if (y < CHAIN_AUTOSCROLL_EDGE) {
+            dy = -Math.min(CHAIN_AUTOSCROLL_STEP, Math.ceil((CHAIN_AUTOSCROLL_EDGE - y) / 5) + 2);
+        } else if (h > 0 && y > h - CHAIN_AUTOSCROLL_EDGE) {
+            dy = Math.min(CHAIN_AUTOSCROLL_STEP, Math.ceil((y - (h - CHAIN_AUTOSCROLL_EDGE)) / 5) + 2);
+        }
+        if (dy && typeof window.scrollBy === "function") {
+            try {
+                window.scrollBy(0, dy);
+            } catch (e) {
+                /* 忽略 */
+            }
+            chainUpdateSlotFromPointer(d.lastX, d.lastY);
+        }
+        chainAutoScrollRaf = chainRequestFrame(chainAutoScrollTick);
+    }
+
+    function chainStartAutoScroll() {
+        if (!chainAutoScrollRaf && chainDragState && chainDragState.mode !== "keyboard") {
+            chainAutoScrollRaf = chainRequestFrame(chainAutoScrollTick);
+        }
+    }
+
+    function chainStopAutoScroll() {
+        if (chainAutoScrollRaf) {
+            chainCancelFrame(chainAutoScrollRaf);
+            chainAutoScrollRaf = 0;
+        }
+    }
+
+    /* ---------- 读屏播报 / 排序 HUD ---------- */
+
+    function chainAnnounce(text) {
+        if (!chainEl.srLive) return;
+        if (chainAnnounceTimer) window.clearTimeout(chainAnnounceTimer);
+        chainAnnounceTimer = window.setTimeout(function () {
+            if (!chainEl.srLive) return;
+            chainEl.srLive.textContent = "";
+            chainEl.srLive.textContent = String(text == null ? "" : text);
+        }, 30);
+    }
+
+    function chainKeycap(text) {
+        var k = document.createElement("kbd");
+        k.textContent = String(text == null ? "" : text);
+        return k;
+    }
+
+    function chainKeycapIcon(iconId) {
+        var k = document.createElement("kbd");
+        k.appendChild(chainIcon(iconId));
+        return k;
+    }
+
+    function chainTextNode(text) {
+        var span = document.createElement("span");
+        span.textContent = String(text == null ? "" : text);
+        return span;
+    }
+
+    /** 排序 HUD：拖动图标 + 节点名 + 位次 pill + 操作提示（按输入方式切换）。 */
+    function chainUpdateHud() {
+        var hud = chainEl.sortHud;
+        var d = chainDragState;
+        if (!hud) return;
+        if (!d) {
+            if (hud.classList) hud.classList.remove("is-on");
+            return;
+        }
+        var moved = findChainNodeById(d.id);
+        var isHome = d.slot === d.fromIndex;
+        if (chainEl.hudName) chainEl.hudName.textContent = "「" + (moved && moved.name ? moved.name : "") + "」";
+        if (chainEl.hudPos) {
+            chainEl.hudPos.textContent = "第 " + (d.slot + 1) + " 位" + (isHome ? " · 原位" : "");
+            if (chainEl.hudPos.classList) chainEl.hudPos.classList.toggle("is-home", isHome);
+        }
+        if (chainEl.hudHint) {
+            chainEl.hudHint.textContent = "";
+            if (d.mode === "keyboard") {
+                chainEl.hudHint.appendChild(chainKeycapIcon("i-arrow-up"));
+                chainEl.hudHint.appendChild(chainKeycapIcon("i-arrow-down"));
+                chainEl.hudHint.appendChild(chainTextNode("移动"));
+                chainEl.hudHint.appendChild(chainKeycap("Enter"));
+                chainEl.hudHint.appendChild(chainTextNode("确认"));
+                chainEl.hudHint.appendChild(chainKeycap("Esc"));
+                chainEl.hudHint.appendChild(chainTextNode("取消"));
+            } else if (d.mode === "touch" || d.mode === "long") {
+                chainEl.hudHint.appendChild(chainTextNode("松手放置"));
+            } else {
+                chainEl.hudHint.appendChild(chainTextNode("松手放置 ·"));
+                chainEl.hudHint.appendChild(chainKeycap("Esc"));
+                chainEl.hudHint.appendChild(chainTextNode("取消"));
+            }
+        }
+        if (hud.classList) hud.classList.add("is-on");
+    }
+
+    /* ---------- 按压态 / 起拖 / 结束 ---------- */
+
+    /** 是否允许对某节点起拖（测试中 / 全部测试 / 保存顺序中一律禁止）。 */
+    function chainCanStartSort(node) {
+        if (!state.chain.enabled) return false;
+        if (state.chain.testingAll || state.chain.reordering) return false;
+        if (node && node.id) {
+            var st = state.chain.statuses[node.id];
+            if (st && st.state === "testing") return false;
+        }
+        return true;
+    }
+
+    function chainCancelPress() {
+        var p = chainPress;
+        if (!p) return;
+        if (p.timer) window.clearTimeout(p.timer);
+        if (p.card && p.card.classList) p.card.classList.remove("is-pressing");
+        chainPress = null;
+    }
+
+    /** 列表 pointerdown：卡片非按钮区按下 → 进入按压态（触屏 / 鼠标都支持长按提起）。 */
+    function chainOnPointerDown(ev) {
+        if (!ev || chainDragState || chainPress) return;
+        if (!state.chain.enabled) return;
+        if (ev.pointerType === "mouse" && typeof ev.button === "number" && ev.button !== 0) return;
+        var t = ev.target;
+        if (!t || typeof t.closest !== "function") return;
+        if (chainIsControlTarget(t)) return;
+        var card = t.closest(".chain-card");
+        if (!card) return;
+        if (chainEl.list && typeof chainEl.list.contains === "function" && !chainEl.list.contains(card)) return;
+        var id = card.getAttribute("data-chain-id");
+        var node = findChainNodeById(id);
+        if (!node) return;
+        if (!chainCanStartSort(node)) return;
+        var isTouch = ev.pointerType === "touch" || ev.pointerType === "pen";
+        chainPress = {
+            pointerId: ev.pointerId,
+            id: id,
+            mode: isTouch ? "touch" : "mouse",
+            x0: Number(ev.clientX) || 0,
+            y0: Number(ev.clientY) || 0,
+            card: card,
+            timer: 0
+        };
+        if (card.classList) card.classList.add("is-pressing");
+        var pressRef = chainPress;
+        try {
+            pressRef.timer = window.setTimeout(function () {
+                if (chainPress === pressRef) {
+                    chainStartDragFromPress(pressRef.x0, pressRef.y0, pressRef.mode === "touch" ? "touch" : "long");
+                }
+            }, CHAIN_HOLD_MS);
+        } catch (e) {
+            pressRef.timer = 0;
+        }
+    }
+
+    /**
+     * 从按压态进入拖拽：造浮卡 + 落位槽、隐藏被拖卡片、FLIP 让位、露出 HUD。
+     * @param {number} x 起拖点 X（指针 / 触点）
+     * @param {number} y 起拖点 Y
+     * @param {"mouse"|"touch"|"long"} dragMode 触发方式
+     */
+    function chainStartDragFromPress(x, y, dragMode) {
+        var p = chainPress;
+        if (!p || chainDragState) return;
+        var fromIndex = chainIndexOfNodeId(p.id);
+        if (fromIndex < 0) {
+            chainCancelPress();
+            return;
+        }
+        if (p.timer) {
+            try { window.clearTimeout(p.timer); } catch (e) { /* 忽略 */ }
+            p.timer = 0;
+        }
+        chainPress = null;
+        var card = chainCardElById(p.id) || p.card;
+        if (card && card.classList) card.classList.remove("is-pressing");
+        var layoutW = card && isFinite(Number(card.offsetWidth)) ? Number(card.offsetWidth) : 0;
+        var layoutH = card && isFinite(Number(card.offsetHeight)) ? Number(card.offsetHeight) : 0;
+        var rect = null;
+        try {
+            rect = card && typeof card.getBoundingClientRect === "function" ? card.getBoundingClientRect() : null;
+        } catch (e) {
+            rect = null;
+        }
+        var ghost = null;
+        var ox = layoutW / 2;
+        var oy = layoutH / 2;
+        if (dragMode === "touch" || dragMode === "long") {
+            /* 卡片悬在触点上方 28px、水平居中，避免手指遮挡 */
+            ox = layoutW / 2;
+            oy = layoutH + CHAIN_GHOST_OFFSET;
+        } else if (rect) {
+            ox = x - (Number(rect.left) || 0);
+            oy = y - (Number(rect.top) || 0);
+        }
+        if (card && typeof card.cloneNode === "function") {
+            try {
+                ghost = card.cloneNode(true);
+                if (ghost.classList) {
+                    ghost.classList.remove("is-pressing");
+                    ghost.classList.remove("is-just-moved");
+                    ghost.classList.add("drag-ghost");
+                }
+                ghost.removeAttribute("tabindex");
+                /* 浮卡是克隆体：去掉 data-chain-id，避免被列表查询 / 测试选择器误认成卡片 */
+                ghost.removeAttribute("data-chain-id");
+                ghost.setAttribute("data-chain-ghost", "true");
+                ghost.setAttribute("aria-hidden", "true");
+                ghost.style.width = layoutW + "px";
+                ghost.style.height = layoutH + "px";
+                var ghostBtns = typeof ghost.querySelectorAll === "function" ? ghost.querySelectorAll("button") : [];
+                for (var b = 0; b < ghostBtns.length; b += 1) ghostBtns[b].tabIndex = -1;
+                ghost.style.transform = "translate3d(" + (x - ox) + "px," + (y - oy) + "px,0) rotate(0deg) scale(0.98)";
+                if (document.body && document.body.appendChild) document.body.appendChild(ghost);
+            } catch (e) {
+                ghost = null;
+            }
+        }
+        /* 落位槽与「被拖卡片」等高：原位槽接替卡片时不引起下方卡片跳动 */
+        chainSetRootVar("--slot-h", layoutH + "px");
+        chainDragState = {
+            id: p.id,
+            fromIndex: fromIndex,
+            slot: fromIndex,
+            mode: dragMode,
+            pointerId: p.pointerId,
+            ghost: ghost,
+            ox: ox,
+            oy: oy,
+            lastX: x,
+            lastY: y,
+            card: card,
+            slotEl: null
+        };
+        if (document.body && document.body.classList) document.body.classList.add("is-sorting");
+        var first = chainCaptureRects();
+        if (card) card.hidden = true;
+        chainCreateSlot();
+        chainPlayFlip(first);
+        chainUpdateHud();
+        if (dragMode === "touch" || dragMode === "long") chainVibrate(12);
+        /* 提起动画：下一帧把浮卡摆到倾斜 1.2° / 放大 1.02 的「提起」姿态 */
+        var dragRef = chainDragState;
+        chainRequestFrame(function () {
+            if (chainDragState === dragRef) chainMoveGhost(x, y);
+        });
+        chainStartAutoScroll();
+        var movedNode = findChainNodeById(p.id);
+        chainAnnounce("已提起「" + (movedNode && movedNode.name ? movedNode.name : "") + "」，第 "
+            + (fromIndex + 1) + " 位。松手放置，Esc 取消");
+    }
+
+    /** 键盘提起（卡片聚焦后 Space / Enter）：不造浮卡，只出落位槽 + HUD。 */
+    function chainStartKeyboardDrag(id, index) {
+        if (chainDragState || chainPress) return;
+        var node = findChainNodeById(id);
+        if (!node) return;
+        var card = chainCardElById(id);
+        var h = card && isFinite(Number(card.offsetHeight)) ? Number(card.offsetHeight) : 0;
+        chainSetRootVar("--slot-h", h + "px");
+        chainDragState = {
+            id: id,
+            fromIndex: index,
+            slot: index,
+            mode: "keyboard",
+            pointerId: -1,
+            ghost: null,
+            ox: 0,
+            oy: 0,
+            lastX: 0,
+            lastY: 0,
+            card: card,
+            slotEl: null
+        };
+        if (document.body && document.body.classList) document.body.classList.add("is-sorting");
+        var first = chainCaptureRects();
+        if (card) card.hidden = true;
+        chainCreateSlot();
+        chainPlayFlip(first);
+        chainUpdateHud();
+        chainAnnounce("已提起「" + node.name + "」，第 " + (index + 1) + " 位。方向键移动，回车确认，Esc 取消");
+    }
+
+    function chainKeyboardMove(delta) {
+        var d = chainDragState;
+        if (!d) return;
+        var maxSlot = Math.max(0, (Array.isArray(state.chain.nodes) ? state.chain.nodes.length : 1) - 1);
+        var next = Math.max(0, Math.min(maxSlot, d.slot + delta));
+        if (next === d.slot) return;
+        chainApplySlot(next);
+        chainAnnounce("第 " + (next + 1) + " 位" + (next === d.fromIndex ? "，原位" : ""));
+    }
+
+    /**
+     * 结束拖拽：清理浮卡 / 落位槽 / 状态类；有变化才提交保存，否则无变更。
+     * @param {boolean} commit 是否提交新顺序（Esc / pointercancel 传 false）
+     */
+    function chainFinishDrag(commit) {
+        var d = chainDragState;
+        if (!d) return;
+        chainDragState = null;
+        if (d.ghost) {
+            var ghost = d.ghost;
+            try {
+                ghost.style.transition = "opacity .16s ease, transform .16s ease";
+                ghost.style.opacity = "0";
+                if (d.mode === "touch" || d.mode === "long") {
+                    ghost.style.transform = "translate3d(" + (d.lastX - d.ox) + "px," + (d.lastY - d.oy + 10) + "px,0) rotate(0deg) scale(0.94)";
+                }
+                window.setTimeout(function () {
+                    if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+                }, 180);
+            } catch (e) {
+                if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+            }
+        }
+        if (d.slotEl && d.slotEl.parentNode) d.slotEl.parentNode.removeChild(d.slotEl);
+        if (d.card) d.card.hidden = false;
+        if (document.body && document.body.classList) document.body.classList.remove("is-sorting");
+        chainClearRootVar("--slot-h");
+        chainStopAutoScroll();
+        chainUpdateHud();
+
+        var prevNodes = Array.isArray(state.chain.nodes) ? state.chain.nodes.slice() : [];
+        var moved = findChainNodeById(d.id);
+        var others = [];
+        for (var i = 0; i < prevNodes.length; i += 1) {
+            if (prevNodes[i] && prevNodes[i].id && prevNodes[i].id !== d.id) others.push(prevNodes[i]);
+        }
+        var slot = Math.max(0, Math.min(Number(d.slot) || 0, others.length));
+        var changed = !!(commit && moved && slot !== d.fromIndex);
+        if (changed) {
+            var nextNodes = others.slice();
+            nextNodes.splice(slot, 0, moved);
+            var pendingCommit = chainCommitOrder(prevNodes, nextNodes, moved.id);
+            if (d.mode === "keyboard" && pendingCommit && typeof pendingCommit.then === "function") {
+                /* 保存成功后列表会重渲染：等它落定再把焦点还给该卡片 */
+                pendingCommit.then(function () {
+                    chainFocusCard(d.id);
+                }, function () {
+                    chainFocusCard(d.id);
+                });
+                return;
+            }
+        }
+        if (d.mode === "keyboard") chainFocusCard(d.id);
+    }
+
+    /** 键盘排序结束后把焦点还给指定卡片。 */
+    function chainFocusCard(id) {
+        var el = chainCardElById(id);
+        if (!el || typeof el.focus !== "function") return;
+        try {
+            el.focus({ preventScroll: true });
+        } catch (e) {
+            try { el.focus(); } catch (e2) { /* 忽略 */ }
+        }
+    }
+
+    /** 窗口 pointermove：按压态阈值判定（触屏位移 > 10px 取消 / 鼠标位移 > 5px 立即起拖）。 */
+    function chainOnPointerMove(ev) {
+        if (!ev) return;
+        if (chainPress && ev.pointerId === chainPress.pointerId) {
+            var p = chainPress;
+            var dx = (Number(ev.clientX) || 0) - p.x0;
+            var dy = (Number(ev.clientY) || 0) - p.y0;
+            var dist = Math.sqrt(dx * dx + dy * dy);
+            if (p.mode === "touch") {
+                if (dist > CHAIN_TOUCH_SLOP) chainCancelPress();
+            } else if (dist > CHAIN_MOUSE_SLOP) {
+                chainStartDragFromPress(Number(ev.clientX) || 0, Number(ev.clientY) || 0, "mouse");
+            }
+            return;
+        }
+        var d = chainDragState;
+        if (d && d.mode !== "keyboard" && ev.pointerId === d.pointerId) {
+            d.lastX = Number(ev.clientX) || 0;
+            d.lastY = Number(ev.clientY) || 0;
+            chainMoveGhost(d.lastX, d.lastY);
+            chainUpdateSlotFromPointer(d.lastX, d.lastY);
+        }
+    }
+
+    function chainOnPointerUp(ev) {
+        if (!ev) return;
+        if (chainPress && ev.pointerId === chainPress.pointerId) {
+            chainCancelPress();
+            return;
+        }
+        var d = chainDragState;
+        if (d && d.mode !== "keyboard" && ev.pointerId === d.pointerId) chainFinishDrag(true);
+    }
+
+    function chainOnPointerCancel(ev) {
+        if (!ev) return;
+        if (chainPress && ev.pointerId === chainPress.pointerId) {
+            chainCancelPress();
+            return;
+        }
+        var d = chainDragState;
+        if (d && d.mode !== "keyboard" && ev.pointerId === d.pointerId) chainFinishDrag(false);
+    }
+
+    /** 触屏拖拽激活期间阻止页面滚动。 */
+    function chainOnTouchMove(ev) {
+        var d = chainDragState;
+        if (d && (d.mode === "touch" || d.mode === "long") && ev && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+        }
+    }
+
+    /** 卡片区一律屏蔽系统右键 / 长按菜单（避免与长按提起冲突）。 */
+    function chainOnContextMenu(ev) {
+        if (!ev) return;
+        var t = ev.target;
+        if (t && typeof t.closest === "function" && t.closest(".chain-card") && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+        }
+    }
+
+    /** 列表 keydown：卡片聚焦后 Space / Enter 提起（阻止冒泡，避免被同一事件立即确认）。 */
+    function chainOnListKeydown(ev) {
+        if (!ev || chainDragState || chainPress) return;
+        if (ev.key !== " " && ev.key !== "Enter" && ev.key !== "Spacebar") return;
+        var t = ev.target;
+        if (!t || typeof t.closest !== "function") return;
+        if (chainIsControlTarget(t)) return;
+        var card = t.closest(".chain-card");
+        if (!card) return;
+        var id = card.getAttribute("data-chain-id");
+        var index = chainIndexOfNodeId(id);
+        if (index < 0) return;
+        var node = state.chain.nodes[index];
+        if (!chainCanStartSort(node)) return;
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        chainStartKeyboardDrag(id, index);
+    }
+
+    /** 全局 keydown：拖拽中的方向键 / 确认 / 取消；按压态 Esc 取消。 */
+    function chainOnKeydown(ev) {
+        if (!ev) return;
+        var d = chainDragState;
+        if (!d) {
+            if (chainPress && (ev.key === "Escape" || ev.keyCode === 27)) chainCancelPress();
+            return;
+        }
+        if (d.mode === "keyboard") {
+            if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") {
+                if (typeof ev.preventDefault === "function") ev.preventDefault();
+                chainKeyboardMove(-1);
+            } else if (ev.key === "ArrowDown" || ev.key === "ArrowRight") {
+                if (typeof ev.preventDefault === "function") ev.preventDefault();
+                chainKeyboardMove(1);
+            } else if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+                if (typeof ev.preventDefault === "function") ev.preventDefault();
+                chainFinishDrag(true);
+            } else if (ev.key === "Escape" || ev.keyCode === 27) {
+                if (typeof ev.preventDefault === "function") ev.preventDefault();
+                chainFinishDrag(false);
+            }
+            return;
+        }
+        if (ev.key === "Escape" || ev.keyCode === 27) {
+            if (typeof ev.preventDefault === "function") ev.preventDefault();
+            chainFinishDrag(false);
+        }
     }
 
     /**
      * 乐观更新界面顺序并 PATCH /api/chain 保存完整 id 顺序；失败回滚旧顺序并提示。
+     * 成功时弹带「撤销」的 toast（撤销 = 把旧顺序重新提交保存）。
      * @param {object[]} prevNodes 拖拽前顺序
      * @param {object[]} nextNodes 新顺序
+     * @param {string} [movedId] 被移动的节点 id（用于 toast 与落点脉冲；撤销时留空）
      * @returns {Promise<boolean>} 是否保存成功
      */
-    async function chainCommitOrder(prevNodes, nextNodes) {
+    async function chainCommitOrder(prevNodes, nextNodes, movedId) {
         if (!state.chain.enabled) return false;
         if (state.chain.testingAll || state.chain.reordering) return false;
         state.chain.reordering = true;
@@ -2436,7 +3343,19 @@
         if (!errText && r && r.ok && r.body && r.body.ok === true) {
             renderChainList();
             log("已保存链式节点顺序", "ok");
-            toast("节点顺序已保存", "ok");
+            var moved = movedId ? findChainNodeById(movedId) : null;
+            var pos = movedId ? chainIndexOfNodeId(movedId) : -1;
+            if (moved && pos >= 0) {
+                var movedEl = chainCardElById(movedId);
+                if (movedEl && movedEl.classList && !chainReduceMotion()) movedEl.classList.add("is-just-moved");
+                toast("已将「" + moved.name + "」移到第 " + (pos + 1) + " 位 · 节点顺序已保存", "ok", {
+                    actionText: "撤销",
+                    onAction: function () { chainUndoOrder(nextNodes, prevNodes); },
+                    duration: 4200
+                });
+            } else {
+                toast("节点顺序已保存", "ok");
+            }
             return true;
         }
         if (!errText) errText = r && r.body && r.body.error ? r.body.error : errOf(r || { status: "?" });
@@ -2447,12 +3366,26 @@
         return false;
     }
 
-    function buildChainItem(node) {
+    /** 撤销排序：把旧顺序重新提交保存，成功后再提示「已撤销排序」。 */
+    function chainUndoOrder(currentNodes, targetNodes) {
+        if (state.chain.testingAll || state.chain.reordering) return;
+        var pending = chainCommitOrder(currentNodes, targetNodes, "");
+        if (pending && typeof pending.then === "function") {
+            pending.then(function (ok) {
+                if (ok) toast("已撤销排序", "ok");
+            }, function () {
+                /* chainCommitOrder 内部已处理失败提示 */
+            });
+        }
+    }
+
+    function buildChainItem(node, displayIndex) {
         var item = document.createElement("article");
         item.className = "chain-card";
         item.setAttribute("data-chain-id", node.id);
-        item.setAttribute("draggable", "true");
-        item.setAttribute("title", "拖拽调整排序");
+        item.setAttribute("role", "listitem");
+        item.setAttribute("tabindex", "0");
+        item.setAttribute("aria-label", chainCardAria(node, displayIndex));
         item.appendChild(chainDragHandle());
 
         var tile = document.createElement("span");
@@ -2471,22 +3404,30 @@
         name.className = "chain-name";
         name.textContent = node.name;
         top.appendChild(name);
+
+        var isCm = node.source === "cm";
         var source = document.createElement("span");
-        source.className = "tag-src";
-        source.textContent = node.source === "cm" ? "CM 代理池" : "自定义";
+        source.className = "tag-src " + (isCm ? "is-cm" : "is-custom");
+        source.appendChild(chainIcon(isCm ? "i-pool" : "i-plug"));
+        var sourceText = document.createElement("span");
+        sourceText.textContent = isCm ? "CM 代理池" : "自定义";
+        source.appendChild(sourceText);
         top.appendChild(source);
+
         if (node.username) {
+            /* 账密认证：仅钥匙图标的小方块，语义交给 title / aria-label */
             var authTag = document.createElement("span");
-            authTag.className = "tag-src";
-            authTag.textContent = "账密认证";
+            authTag.className = "tag-src is-auth";
+            authTag.setAttribute("title", "已配置账密认证");
+            authTag.setAttribute("aria-label", "账密认证");
+            authTag.appendChild(chainIcon("i-key"));
             top.appendChild(authTag);
         }
         body.appendChild(top);
 
-        var addr = document.createElement("code");
-        addr.className = "chain-addr";
-        addr.textContent = chainAddressText(node);
-        body.appendChild(addr);
+        var meta = document.createElement("div");
+        meta.className = "chain-card-meta";
+        body.appendChild(meta);
         item.appendChild(body);
 
         var side = document.createElement("div");
@@ -2496,6 +3437,7 @@
         status.className = "chip chain-status is-muted";
         var dot = document.createElement("span");
         dot.className = "chip-dot";
+        dot.setAttribute("aria-hidden", "true");
         status.appendChild(dot);
         var statusText = document.createElement("span");
         statusText.className = "chain-status-text";
@@ -2505,6 +3447,7 @@
         var btnTest = document.createElement("button");
         btnTest.type = "button";
         btnTest.className = "mini-btn";
+        btnTest.setAttribute("aria-label", "测试 " + String(node.name || ""));
         btnTest.appendChild(chainIcon("i-refresh"));
         var btnTestText = document.createElement("span");
         btnTestText.textContent = "测试";
@@ -2515,6 +3458,7 @@
         var btnDel = document.createElement("button");
         btnDel.type = "button";
         btnDel.className = "mini-btn is-danger";
+        btnDel.setAttribute("aria-label", "删除 " + String(node.name || ""));
         btnDel.appendChild(chainIcon("i-trash"));
         var btnDelText = document.createElement("span");
         btnDelText.textContent = "删除";
@@ -2524,39 +3468,11 @@
 
         item.appendChild(side);
 
-        /* 拖拽排序：整卡可拖，按钮 / 链接 / 表单控件上按下时不触发拖拽 */
-        item.addEventListener("mousedown", function (ev) {
-            if (chainIsControlTarget(ev ? ev.target : null)) chainHoldControl = true;
-        });
-        item.addEventListener("dragstart", function (ev) {
-            if (!state.chain.enabled || state.chain.testingAll || state.chain.reordering) {
-                if (ev && ev.preventDefault) ev.preventDefault();
-                return;
-            }
-            if (chainHoldControl || chainIsControlTarget(ev ? ev.target : null)) {
-                chainHoldControl = false;
-                if (ev && ev.preventDefault) ev.preventDefault();
-                return;
-            }
-            chainBeginDrag(node, item, ev);
-        });
-        item.addEventListener("dragover", function (ev) {
-            chainHandleDragOver(node, item, ev);
-        });
-        item.addEventListener("dragleave", function (ev) {
-            chainHandleDragLeave(node, item, ev);
-        });
-        item.addEventListener("drop", function (ev) {
-            chainHandleDrop(node, item, ev);
-        });
-        item.addEventListener("dragend", function () {
-            chainEndDrag();
-        });
-
         state.chain.itemEls[node.id] = {
             root: item,
             status: status,
             statusText: statusText,
+            meta: meta,
             btnTest: btnTest,
             btnDel: btnDel
         };
@@ -2575,10 +3491,12 @@
             return;
         }
         if (chainEl.empty) chainEl.empty.hidden = true;
+        var displayIndex = 0;
         for (var i = 0; i < nodes.length; i += 1) {
             var node = nodes[i];
             if (!node || !node.id) continue;
-            chainEl.list.appendChild(buildChainItem(node));
+            chainEl.list.appendChild(buildChainItem(node, displayIndex));
+            displayIndex += 1;
         }
         updateChainSummary();
     }
@@ -2697,7 +3615,9 @@
                     ms: Number(r.body.responseTime) || 0,
                     error: "",
                     ip: r.body.ip || "",
-                    country: r.body.country || ""
+                    country: r.body.country || "",
+                    countryCode: r.body.countryCode || "",
+                    city: r.body.city || ""
                 }
             };
         }
@@ -3113,7 +4033,7 @@
         renderCmRegionOptions([]);
         if (chainEl.cmList) chainEl.cmList.textContent = "";
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "选择地区后自动验证该地区的代理。";
+            chainEl.cmSummary.textContent = "选择地区后自动验证该地区的代理 · " + CHAIN_MS_NOTE;
         }
         if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载后请先在上方选择地区";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = false;
@@ -3128,6 +4048,27 @@
             }, 180);
         }
         document.body.classList.remove("modal-open");
+    }
+
+    /**
+     * 自定义代理验证成功的提示文案：可用 · CF 边缘节点 → 代理 N ms · 落地 IP <ip>（<国家> · <城市>）。
+     * 字段缺失时逐级降级（只显示 ip 或只显示 ms）；毫秒统一称「探测耗时」。
+     * @param {any} body /api/check 响应体
+     * @returns {string}
+     */
+    function chainCheckOkText(body) {
+        var b = body || {};
+        var ms = Number(b.responseTime) || 0;
+        var geoParts = [];
+        if (b.country) geoParts.push(String(b.country));
+        if (b.city) geoParts.push(String(b.city));
+        var geo = geoParts.join(" · ");
+        var parts = [];
+        if (ms > 0) parts.push("CF 边缘节点 → 代理 " + ms + " ms");
+        if (b.ip) parts.push("落地 IP " + String(b.ip) + (geo ? "（" + geo + "）" : ""));
+        else if (geo) parts.push(geo);
+        if (!parts.length) return "可用（CF 边缘节点到代理探测成功）";
+        return "可用 · " + parts.join(" · ");
     }
 
     /* ---------- 自定义代理：验证 / 添加 ---------- */
@@ -3177,15 +4118,8 @@
             return;
         }
         if (r && r.ok && r.body && r.body.success === true) {
-            var info = [];
-            if (r.body.ip) info.push("出口 IP " + r.body.ip);
-            var loc = [];
-            if (r.body.country) loc.push(r.body.country);
-            if (r.body.city) loc.push(r.body.city);
-            if (loc.length) info.push(loc.join(" · "));
-            info.push((Number(r.body.responseTime) || 0) + " ms");
             state.chain.checkPassed = true;
-            chainSetCheckResult({ state: "ok", text: "验证通过：" + info.join(" · ") });
+            chainSetCheckResult({ state: "ok", text: chainCheckOkText(r.body) });
         } else {
             var reason = r && r.body && r.body.error ? r.body.error : (r ? errOf(r) : "未知错误");
             chainSetCheckResult({ state: "fail", text: "验证失败：" + reason });
@@ -3464,12 +4398,6 @@
         return cmFlagCodeFromEmoji(entry.countryEmoji);
     }
 
-    function cmEntryMaskedProxy(entry) {
-        var host = entry.host.indexOf(":") >= 0 ? "[" + entry.host + "]" : entry.host;
-        var auth = entry.username ? "***@" : "";
-        return entry.protocol + "://" + auth + host + ":" + entry.port;
-    }
-
     /** 链式节点 / CM 条目的去重键（与后端 chainProxyKey 一致）。 */
     function chainProxyKeyOf(obj) {
         return String(obj && obj.protocol ? obj.protocol : "").toLowerCase()
@@ -3576,18 +4504,21 @@
         chainSyncCmRegionUi();
     }
 
-    /** 顶部汇总：共 N 个代理 · M 个地区（说明选择地区后自动验证）。 */
+    /** 探测耗时说明（CM 面板与链式面板共用口径：只表示可用性，不代表实际速度）。 */
+    var CHAIN_MS_NOTE = "毫秒数为 Cloudflare 边缘节点到代理的探测耗时，仅用于判断节点是否可用，不代表实际使用速度。";
+
+    /** 顶部汇总：共 N 个代理 · M 个地区；并常驻探测耗时说明。 */
     function updateCmSummary(total, regionCount, failedProtocols) {
         if (!chainEl.cmSummary) return;
         if (!total) {
-            chainEl.cmSummary.textContent = "共 0 个代理 · 0 个地区";
+            chainEl.cmSummary.textContent = "共 0 个代理 · 0 个地区 · " + CHAIN_MS_NOTE;
             return;
         }
         var text = "共 " + total + " 个代理 · " + regionCount + " 个地区 · 选择地区后自动验证该地区的代理";
         if (failedProtocols && failedProtocols.length) {
             text += "（" + failedProtocols.join(" / ") + " 列表加载失败）";
         }
-        chainEl.cmSummary.textContent = text;
+        chainEl.cmSummary.textContent = text + " · " + CHAIN_MS_NOTE;
     }
 
     function updateCmStatus(done, total, okCount) {
@@ -3616,33 +4547,39 @@
         var btn = refs.btn;
         var status = entry.status || { state: "pending" };
         var key = chainProxyKeyOf(entry);
+        var label = "添加";
+        var iconId = "";
+        var hidden = false;
+        var disabled = true;
+        var added = false;
+        var primary = false;
         if (status.state === "pending" || status.state === "testing") {
-            btn.hidden = false;
-            btn.disabled = true;
-            btn.classList.remove("btn-primary");
-            btn.textContent = status.state === "testing" ? "验证中…" : "等待验证";
-            return;
-        }
-        if (status.state !== "ok") {
-            btn.hidden = true;
-            btn.disabled = true;
-            btn.textContent = "不可用";
-            return;
-        }
-        btn.hidden = false;
-        if (isCmEntryAdded(entry)) {
-            btn.disabled = true;
-            btn.classList.remove("btn-primary");
-            btn.textContent = "已添加";
+            label = status.state === "testing" ? "验证中…" : "等待验证";
+        } else if (status.state !== "ok") {
+            hidden = true;
+            label = "不可用";
+        } else if (isCmEntryAdded(entry)) {
+            added = true;
+            label = "已添加";
+            iconId = "i-check";
         } else if (state.chain.cmAdding[key]) {
-            btn.disabled = true;
-            btn.classList.remove("btn-primary");
-            btn.textContent = "添加中…";
+            label = "添加中…";
         } else {
-            btn.disabled = false;
-            btn.classList.add("btn-primary");
-            btn.textContent = "添加";
+            label = "添加";
+            disabled = false;
+            primary = true;
         }
+        btn.hidden = hidden;
+        btn.disabled = disabled;
+        if (btn.classList) {
+            btn.classList.toggle("is-added", added);
+            btn.classList.toggle("btn-primary", primary && !added);
+        }
+        btn.textContent = "";
+        if (iconId) btn.appendChild(chainIcon(iconId));
+        var text = document.createElement("span");
+        text.textContent = label;
+        btn.appendChild(text);
     }
 
     function updateCmItem(entry, skipHint) {
@@ -3654,16 +4591,21 @@
         var statusCls = "chip cm-state is-muted";
         var statusText = "待验证";
         var title = "尚未验证";
+        var spin = false;
         if (status.state === "testing") {
-            itemClass += " is-dim";
+            itemClass += " is-testing";
             statusCls = "chip cm-state is-warn";
-            statusText = "验证中…";
+            statusText = "测试中…";
             title = "正在验证代理可用性";
+            spin = true;
         } else if (status.state === "ok") {
+            var ms = Number(status.ms) || 0;
             itemClass += " is-ok";
+            if (isCmEntryAdded(entry)) itemClass += " is-added";
             statusCls = "chip cm-state is-ok";
-            statusText = "可用 · " + (Number(status.ms) || 0) + " ms";
-            title = "出口 IP " + (status.ip || "未知") + (status.country ? " · " + status.country : "");
+            statusText = "可用 · " + ms + " ms";
+            /* 毫秒语义：CF 边缘节点到代理的探测耗时，只表示可用性 */
+            title = "CF 边缘节点到该代理的探测耗时 " + ms + " ms，仅表示可用，不代表实际速度";
         } else if (status.state === "fail") {
             itemClass += " is-dim";
             statusCls = "chip cm-state is-danger";
@@ -3674,8 +4616,17 @@
         if (refs.status) {
             setClass(refs.status, statusCls);
             refs.status.setAttribute("title", title);
+            refs.status.setAttribute("aria-label", title);
+            /* 状态图标可能是圆点或 spinner：整组重建保证切换干净 */
+            refs.status.textContent = "";
+            var lead = document.createElement("span");
+            lead.className = spin ? "chip-spin" : "chip-dot";
+            lead.setAttribute("aria-hidden", "true");
+            refs.status.appendChild(lead);
+            refs.status.appendChild(refs.statusText);
         }
         if (refs.statusText) refs.statusText.textContent = statusText;
+        chainFillIpLine(refs.ipRow, status);
         updateCmButton(entry, refs);
         // 「仅显示可用」只用 hidden 隐藏（保留条目 DOM），验证中测出可用即可立即显示
         refs.root.hidden = !!state.chain.cmOnlyUsable && status.state !== "ok";
@@ -3724,17 +4675,49 @@
         }
     }
 
+    /** 加载骨架屏：3 条占位（aria-hidden，纯装饰）。 */
+    function cmSkeletonNodes() {
+        var out = [];
+        for (var i = 0; i < 3; i += 1) {
+            var row = document.createElement("div");
+            row.className = "cm-skel";
+            row.setAttribute("aria-hidden", "true");
+            var flag = document.createElement("span");
+            flag.className = "sk-flag";
+            row.appendChild(flag);
+            var main = document.createElement("div");
+            main.className = "sk-main";
+            var l1 = document.createElement("span");
+            l1.className = "sk-line w60";
+            main.appendChild(l1);
+            var l2 = document.createElement("span");
+            l2.className = "sk-line w40";
+            main.appendChild(l2);
+            row.appendChild(main);
+            var btn = document.createElement("span");
+            btn.className = "sk-btn";
+            row.appendChild(btn);
+            out.push(row);
+        }
+        return out;
+    }
+
     function renderCmList() {
         if (!chainEl.cmList) return;
         chainEl.cmList.textContent = "";
         state.chain.cmEls = [];
         state.chain.cmEmptyEl = null;
         chainSyncCmRegionUi();
+        if (state.chain.cmLoading) {
+            var skeletons = cmSkeletonNodes();
+            for (var s = 0; s < skeletons.length; s += 1) chainEl.cmList.appendChild(skeletons[s]);
+            return;
+        }
         var allEntries = state.chain.cmEntries || [];
         if (!allEntries.length) {
             var empty = document.createElement("p");
             empty.className = "cm-list-hint";
-            empty.textContent = state.chain.cmLoading ? "正在加载代理列表…" : "暂无可展示的代理，点击「重新加载」重试";
+            empty.textContent = "暂无可展示的代理，点击「重新加载」重试";
             chainEl.cmList.appendChild(empty);
             return;
         }
@@ -3793,16 +4776,18 @@
             st.className = "chip cm-state is-muted";
             var stDot = document.createElement("span");
             stDot.className = "chip-dot";
+            stDot.setAttribute("aria-hidden", "true");
             st.appendChild(stDot);
             var stText = document.createElement("span");
+            stText.className = "cm-state-text";
             st.appendChild(stText);
             title.appendChild(st);
             main.appendChild(title);
 
-            var proxy = document.createElement("code");
-            proxy.className = "cm-proxy";
-            proxy.textContent = cmEntryMaskedProxy(entry);
-            main.appendChild(proxy);
+            /* 第二行：落地 IP 胶囊（不再展示代理地址） */
+            var ipRow = document.createElement("div");
+            ipRow.className = "cm-ip-row";
+            main.appendChild(ipRow);
             item.appendChild(main);
 
             var btn = document.createElement("button");
@@ -3814,7 +4799,13 @@
             })(entry, btn);
             item.appendChild(btn);
 
-            state.chain.cmEls[entry.index] = { root: item, status: st, statusText: stText, btn: btn };
+            state.chain.cmEls[entry.index] = {
+                root: item,
+                status: st,
+                statusText: stText,
+                ipRow: ipRow,
+                btn: btn
+            };
             chainEl.cmList.appendChild(item);
             updateCmItem(entry, true);
         }
@@ -3838,7 +4829,7 @@
         if (chainEl.cmList) chainEl.cmList.textContent = "";
         renderCmList();
         if (chainEl.cmSummary) {
-            chainEl.cmSummary.textContent = "正在汇总代理列表；选择地区后自动验证该地区的代理。";
+            chainEl.cmSummary.textContent = "正在汇总代理列表；选择地区后自动验证该地区的代理 · " + CHAIN_MS_NOTE;
         }
         if (chainEl.cmStatus) chainEl.cmStatus.textContent = "正在加载 CM 代理池（SOCKS5 / HTTP / HTTPS）…";
         if (chainEl.cmLoad) chainEl.cmLoad.disabled = true;
@@ -3884,7 +4875,7 @@
             renderCmRegionOptions([], "加载失败");
             state.chain.cmRegions = [];
             renderCmList();
-            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "加载失败，暂无代理数据";
+            if (chainEl.cmSummary) chainEl.cmSummary.textContent = "加载失败，暂无代理数据 · " + CHAIN_MS_NOTE;
             if (chainEl.cmStatus) chainEl.cmStatus.textContent = "加载失败：SOCKS5 / HTTP / HTTPS 列表均不可用";
             toast("CM 代理池加载失败", "err");
             log("CM 代理池加载失败：三个协议列表均不可用", "err");
@@ -3968,7 +4959,9 @@
                             ms: Number(r.body.responseTime) || 0,
                             error: "",
                             ip: r.body.ip || "",
-                            country: r.body.country || ""
+                            country: r.body.country || "",
+                            countryCode: r.body.countryCode || "",
+                            city: r.body.city || ""
                         };
                     } else {
                         result = { state: "fail", ms: 0, error: r.body && r.body.error ? r.body.error : errOf(r) };
@@ -4129,15 +5122,27 @@
             });
         }
 
-        if (!chainDragDocBound) {
-            chainDragDocBound = true;
-            /* 鼠标抬手 / 拖拽结束后解除「按下位置在控件上」的起拖禁用 */
-            document.addEventListener("mouseup", function () {
-                chainHoldControl = false;
-            });
-            document.addEventListener("dragend", function () {
-                chainHoldControl = false;
-            });
+        if (!chainSortBound) {
+            chainSortBound = true;
+            if (chainEl.list) {
+                chainEl.list.addEventListener("pointerdown", chainOnPointerDown);
+                chainEl.list.addEventListener("contextmenu", chainOnContextMenu);
+                chainEl.list.addEventListener("keydown", chainOnListKeydown);
+            }
+            /* 拖拽中的移动 / 抬手 / 取消：挂到 window（捕获页面外的指针移动） */
+            if (typeof window.addEventListener === "function") {
+                window.addEventListener("pointermove", chainOnPointerMove);
+                window.addEventListener("pointerup", chainOnPointerUp);
+                window.addEventListener("pointercancel", chainOnPointerCancel);
+            }
+            /* 触屏拖拽激活期间阻止页面滚动（仅拖拽时生效，passive: false） */
+            try {
+                document.addEventListener("touchmove", chainOnTouchMove, { passive: false });
+            } catch (e) {
+                document.addEventListener("touchmove", chainOnTouchMove, false);
+            }
+            /* 拖拽中的方向键 / 确认 / 取消（卡片上的 Space / Enter 已在列表处理器里 stopPropagation） */
+            document.addEventListener("keydown", chainOnKeydown);
         }
 
         if (!chainKeydownBound) {

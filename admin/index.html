@@ -55,11 +55,19 @@
     <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3v11"/><path d="m8 10 4 4 4-4"/><path d="M4 19.5h16"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6.5 7 7.4 19a2 2 0 0 0 2 1.8h5.2a2 2 0 0 0 2-1.8L17.5 7"/><path d="M9 7V4.5h6V7"/></symbol>
     <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.7-6.2L3 8.5"/><path d="M3 3.5v5h5"/></symbol>
-    <!-- 链式管理重设计新增：定位针 / 密码显隐 / 下拉箭头 -->
-    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21.5s7-5.6 7-11.2a7 7 0 1 0-14 0c0 5.6 7 11.2 7 11.2z"/><circle cx="12" cy="10.3" r="2.5"/></symbol>
+    <!-- 链式管理重设计新增：密码显隐 / 下拉箭头（i-pin 随 CM 空态改用 i-pool 一并移除） -->
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 6.1A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-2.9 3.6"/><path d="M6.3 7.9A16.7 16.7 0 0 0 2.5 12S6 18 12 18c1.4 0 2.7-.3 3.9-.8"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <!-- 链式管理 v2 新增：页签图标 / 拖拽手柄 / 落位箭头 / 手势 / 撤销（实心圆点组由 symbol 内部显式声明 fill） -->
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2.5v4"/><path d="M15 2.5v4"/><path d="M6.5 6.5h11v3.3a5.5 5.5 0 0 1-11 0V6.5z"/><path d="M12 15.3v6.2"/></symbol>
+    <symbol id="i-pool" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6"/><path d="M4.5 11.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="9" cy="6.5" r="1.6"/><circle cx="15" cy="6.5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="17.5" r="1.6"/><circle cx="15" cy="17.5" r="1.6"/></g></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></symbol>
+    <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 4.5v13"/><path d="m6.8 12.3 5.2 5.2 5.2-5.2"/></symbol>
+    <symbol id="i-hand" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
 </svg>
 
 <div class="app-frame">
@@ -379,13 +387,24 @@
                         </button>
                     </div>
                 </div>
-                <p class="chain-summary" id="chain-summary">尚未添加链式落地节点</p>
-                <div class="chain-list" id="chain-list"></div>
+                <div class="chain-meta" id="chain-meta">
+                    <p class="chain-summary" id="chain-summary">尚未添加链式落地节点</p>
+                    <span class="chain-order-tip">
+                        <svg class="icon" aria-hidden="true"><use href="#i-hand"></use></svg>
+                        <span class="tip-desktop">按住卡片拖动排序 · 键盘按空格提起</span>
+                        <span class="tip-touch">长按卡片 0.4 秒即可拖动排序</span>
+                    </span>
+                </div>
+                <div class="chain-list" id="chain-list" role="list" aria-label="链式落地节点（可拖动排序）"></div>
                 <div class="chain-empty" id="chain-empty">
                     <span class="empty-ico" aria-hidden="true"><svg class="icon"><use href="#i-link"></use></svg></span>
                     <p class="empty-title">还没有链式落地节点</p>
                     <p class="empty-desc">点击右上角「添加代理」，支持自定义代理或从 CM 代理池挑选。</p>
                 </div>
+                <p class="chain-note">
+                    <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+                    <span>「可用 · N ms」是 Cloudflare 边缘节点到代理的探测耗时，仅用于判断节点是否可用，不代表实际使用速度；卡片上的 IP 为 /api/check 返回的落地出口 IP（可能与节点名称或入口所在地不同），点击即可复制。</span>
+                </p>
             </section>
 
             <!-- 运行日志 -->
@@ -605,12 +624,24 @@
         </div>
 
         <div class="mode-tabs" role="tablist" aria-label="添加方式">
-            <button class="mode-tab is-active" id="chain-mode-custom" type="button" role="tab" aria-selected="true">自定义代理</button>
-            <button class="mode-tab" id="chain-mode-cm" type="button" role="tab" aria-selected="false">CM 代理池</button>
+            <button class="mode-tab is-active" id="chain-mode-custom" type="button" role="tab" aria-selected="true" aria-controls="chain-pane-custom">
+                <span class="mode-tab-ico" aria-hidden="true"><svg class="icon"><use href="#i-plug"></use></svg></span>
+                <span class="mode-tab-copy">
+                    <span class="mode-tab-name">自定义代理</span>
+                    <span class="mode-tab-sub">手工填写协议与地址</span>
+                </span>
+            </button>
+            <button class="mode-tab" id="chain-mode-cm" type="button" role="tab" aria-selected="false" aria-controls="chain-pane-cm">
+                <span class="mode-tab-ico" aria-hidden="true"><svg class="icon"><use href="#i-pool"></use></svg></span>
+                <span class="mode-tab-copy">
+                    <span class="mode-tab-name">CM 代理池</span>
+                    <span class="mode-tab-sub">按地区挑选，自动验证</span>
+                </span>
+            </button>
         </div>
 
         <!-- ---------- 自定义代理 ---------- -->
-        <div class="chain-pane" id="chain-pane-custom">
+        <div class="chain-pane" id="chain-pane-custom" role="tabpanel" aria-labelledby="chain-mode-custom">
             <div class="form-body">
 
                 <!-- 01 节点标识 -->
@@ -721,7 +752,7 @@
         </div>
 
         <!-- ---------- CM 代理池 ---------- -->
-        <div class="chain-pane" id="chain-pane-cm" hidden>
+        <div class="chain-pane" id="chain-pane-cm" role="tabpanel" aria-labelledby="chain-mode-cm" hidden>
             <div class="cm-toolbar">
                 <label class="cm-region" for="chain-cm-region">
                     <span class="field-label"><span>地区</span></span>
@@ -737,20 +768,25 @@
                 </button>
             </div>
 
-            <p class="cm-note" id="chain-cm-summary">选择地区后自动验证该地区的代理。</p>
+            <p class="cm-note">
+                <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+                <span id="chain-cm-summary">选择地区后自动验证该地区的代理；毫秒数为 Cloudflare 边缘节点到代理的探测耗时，仅用于判断节点是否可用，不代表实际使用速度。</span>
+            </p>
 
             <div class="cm-subbar">
-                <label class="check-inline" for="chain-cm-only-usable">
-                    <input id="chain-cm-only-usable" type="checkbox">
-                    <span>仅显示可用</span>
-                </label>
+                <div class="cm-subbar-left">
+                    <label class="check-inline" for="chain-cm-only-usable">
+                        <input id="chain-cm-only-usable" type="checkbox">
+                        <span>仅显示可用</span>
+                    </label>
+                </div>
                 <span class="cm-count" id="chain-cm-status" hidden></span>
             </div>
 
             <div class="cm-empty" id="chain-cm-empty">
-                <svg class="icon" aria-hidden="true"><use href="#i-pin"></use></svg>
+                <span class="cm-empty-ico" aria-hidden="true"><svg class="icon"><use href="#i-pool"></use></svg></span>
                 <p class="cm-empty-title">请先在上方选择地区</p>
-                <p class="cm-empty-desc">选定后自动验证并列出该地区的代理。</p>
+                <p class="cm-empty-desc">选定后会自动验证并列出该地区的代理。</p>
             </div>
 
             <div class="cm-list" id="chain-cm-list" hidden></div>
@@ -759,6 +795,15 @@
 </div>
 
 <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+<!-- 链式排序：顶部悬浮 HUD（播报目标位次）+ 读屏实时播报区 -->
+<div class="sort-hud" id="sort-hud" role="status" aria-live="polite">
+    <span class="hud-grip" aria-hidden="true"><svg><use href="#i-grip"></use></svg></span>
+    <span class="hud-name" id="hud-name"></span>
+    <span class="hud-pos" id="hud-pos"></span>
+    <span class="hud-hint" id="hud-hint"></span>
+</div>
+<div class="sr-only" id="chain-sr-live" aria-live="assertive" aria-atomic="true"></div>
 
 <script src="/admin/qr.js"></script>
 <script src="/admin/app.js"></script>
