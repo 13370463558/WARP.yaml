@@ -9,8 +9,9 @@ const Version = '1.0', Build = '2026-12-28 18:39:25';
  *   3. 订阅 token 与管理员会话标记解耦：/sub?token=... 只要 token 对就出配置，
  *      因此 token 可以单独重置（旧链接立即失效）。token 记录 auth:subToken 每次直读 KV、
  *      不进 KV 内存缓存，所以重置后其它 isolate 不会继续按旧值放行（见第 3.1 节）。
- *   4. 注册 WARP 凭证：每次随机打乱注册入口的尝试顺序，
- *      先试第一个入口，失败就换另一个；入口内部再走版本降级链，全程 fetch 直连。
+ *   4. 注册 WARP 凭证：注册入口在线优先、本地兜底（超时或校验失败回退本地），
+ *      每轮注册前随机打乱当次入口顺序，先试第一个入口，失败就换另一个；
+ *      入口内部再走版本降级链，全程 fetch 直连。
  *      入口地址属内部实现细节，任何错误文案、注释与日志都不得暴露。
  *
  * 环境绑定
@@ -50,16 +51,24 @@ const Version = '1.0', Build = '2026-12-28 18:39:25';
 const DEFAULT_RAW_BASE =
     "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
 
-// 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
-// 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
-// 第一个入口失败就换另一个，起到分流与容错的作用。
-// 注意：这里是内部实现细节，不得出现在响应文案、注释或文档里。
+// 本地兜底注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
+// 在线列表拉取成功且校验通过时优先使用在线入口；拉取失败 / 超时 / 校验不通过时回退到这里。
+// 每次注册 API 调用前都会随机打乱当次入口顺序（见 regProxyOrder），
+// 第一个入口失败就换下一个，起到分流与容错的作用。
+// 注意：入口地址属内部实现细节，不得出现在响应文案、注释或日志里。
 const REG_PROXIES = [
     "https://api-cloudflareclient-com.cmliussss.net",
     "https://api-cloudflareclient-com.cmliussss.com",
     "https://g-api-cloudflareclient-com.090227.xyz",
     "https://f-api-cloudflareclient-com.090227.xyz",
 ];
+
+// 在线注册入口列表地址与拉取 / 缓存策略：
+// 成功缓存 5 分钟，超时 4 秒，失败冷却 1 分钟；失败时一律回退本地 REG_PROXIES（不沿用旧在线缓存）。
+const REG_PROXIES_ONLINE_URL = "https://raw.githubusercontent.com/cmliu/cmliu/refs/heads/main/json/warp-reg-proxies.json";
+const REG_PROXIES_ONLINE_TIMEOUT_MS = 4000;
+const REG_PROXIES_ONLINE_TTL_MS = 5 * 60 * 1000;
+const REG_PROXIES_FAIL_COOLDOWN_MS = 60 * 1000;
 
 // 注册端点降级链：path 与 ver（CF-Client-Version）必须严格对应，否则直接被拒。
 // 每个注册入口内部按此顺序依次尝试，一个入口的全部版本都失败后才换下一个入口。
@@ -792,13 +801,107 @@ function isRateLimited(status, bodyText) {
     return status === 429 || /error code:\s*1015/i.test(bodyText || "");
 }
 
+// 在线入口缓存状态（isolate 级内存）：初始值安全，模块顶层不发起任何请求。
+let regProxiesOnlineCache = null;       // { list: string[], expiresAt: number } | null
+let regProxiesOnlineInflight = null;    // Promise<string[]> | null：单飞去重，保证 resolve 为可用数组
+let regProxiesOnlineRetryAfter = 0;     // 失败冷却截止时间戳（ms）
+
+/**
+ * 严格校验并归一化在线注册入口数组。
+ * 规则：必须是非空数组；每项为字符串且可解析为 http:/https: URL（不含 query/hash）；
+ * 去首尾空白、去末尾 `/`、去重；任一元素非法或结果为空即整组判无效，返回 []。
+ * @param {unknown} raw 上游 JSON 解析结果
+ * @returns {string[]} 归一化后的合法 base 列表，或 [] 表示无效
+ */
+function normalizeRegProxyList(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out = [];
+    for (const item of raw) {
+        if (typeof item !== "string") return [];
+        const s = item.trim();
+        if (!s) return [];
+        let u = null;
+        try {
+            u = new URL(s);
+        } catch {
+            return [];
+        }
+        if (u.protocol !== "http:" && u.protocol !== "https:") return [];
+        if (!u.hostname || u.search || u.hash || u.username || u.password) return [];
+        const base = s.replace(/\/+$/, "");
+        if (!base) return [];
+        if (!out.includes(base)) out.push(base);
+    }
+    return out.length > 0 ? out : [];
+}
+
+/**
+ * 拉取在线注册入口列表（HTTP GET + AbortController 超时）。
+ * 任何异常 / 超时 / 非 2xx / JSON 解析失败 / 校验失败都返回 null，绝不向外抛错，也不写日志。
+ * @returns {Promise<string[]|null>} 合法非空列表，或 null 表示本次拉取失败
+ */
+async function fetchOnlineRegProxies() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+        try { controller.abort(); } catch { /* 忽略 */ }
+    }, REG_PROXIES_ONLINE_TIMEOUT_MS);
+    try {
+        const res = await fetch(REG_PROXIES_ONLINE_URL, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+        });
+        if (!res || !res.ok) return null;
+        const data = await res.json();
+        const list = normalizeRegProxyList(data);
+        return list.length > 0 ? list : null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * 获取本轮注册可用的候选入口（在线优先、本地兜底）。
+ * - 成功缓存 TTL 内直接复用，不重复请求；
+ * - 缓存过期或未命中时单飞拉取（并发共享同一个 Promise）；
+ * - 拉取失败（含过期刷新失败）立即回退本地 REG_PROXIES，不沿用旧在线缓存，并进入失败冷却；
+ * - 冷却期内直接返回本地 REG_PROXIES，不访问上游。
+ * @returns {Promise<string[]>} 入口 base 数组副本
+ */
+async function loadRegProxies() {
+    const now = Date.now();
+    if (regProxiesOnlineCache && regProxiesOnlineCache.expiresAt > now) {
+        return regProxiesOnlineCache.list.slice();
+    }
+    if (regProxiesOnlineInflight) return regProxiesOnlineInflight;
+    if (regProxiesOnlineRetryAfter > now) return REG_PROXIES.slice();
+
+    regProxiesOnlineInflight = (async () => {
+        const list = await fetchOnlineRegProxies();
+        const doneAt = Date.now();
+        if (list && list.length > 0) {
+            regProxiesOnlineCache = { list, expiresAt: doneAt + REG_PROXIES_ONLINE_TTL_MS };
+            return list.slice();
+        }
+        regProxiesOnlineCache = null;
+        regProxiesOnlineRetryAfter = doneAt + REG_PROXIES_FAIL_COOLDOWN_MS;
+        return REG_PROXIES.slice();
+    })().catch(() => REG_PROXIES.slice()).finally(() => {
+        regProxiesOnlineInflight = null;
+    });
+    return regProxiesOnlineInflight;
+}
+
 /**
  * 打乱注册入口的尝试顺序（Fisher-Yates，随机源用 crypto.getRandomValues）。
  * 每次注册 API 调用前都调用一次，避免请求总是先落在同一个入口上。
- * @returns {string[]} 入口 base 地址数组（新数组，不改动 REG_PROXIES）
+ * @param {string[]} [sources] 候选入口数组，默认本地 REG_PROXIES
+ * @returns {string[]} 入口 base 地址数组（新数组，不改动传入数组与 REG_PROXIES）
  */
-function regProxyOrder() {
-    const out = REG_PROXIES.slice();
+function regProxyOrder(sources = REG_PROXIES) {
+    const out = sources.slice();
     const rand = crypto.getRandomValues(new Uint32Array(out.length));
     for (let i = out.length - 1; i > 0; i--) {
         const j = rand[i] % (i + 1);
@@ -811,7 +914,8 @@ function regProxyOrder() {
 
 /**
  * 完成一次 WARP API 调用（fetch 直连注册入口）。
- * 尝试顺序：先随机打乱入口顺序 -> 入口内按 REG_ENDPOINTS 版本降级链依次尝试
+ * 尝试顺序：每轮注册先获取有效入口列表（在线优先、本地兜底）并随机打乱
+ * -> 入口内按 REG_ENDPOINTS 版本降级链依次尝试
  * -> 一个入口全部失败后换另一个入口 -> 全部失败则抛 RegError。
  *
  * 失败时只抛出中性文案（不含入口地址 / 路径 / 上游响应），
@@ -824,7 +928,9 @@ function regProxyOrder() {
  * @returns {Promise<object>} 上游 JSON
  */
 async function regCall(path, method, body, token, stats) {
-    const entries = regProxyOrder();
+    // 每轮注册只拉取/读取一次入口列表，绝不放进下面的入口或版本重试循环里
+    const sources = await loadRegProxies();
+    const entries = regProxyOrder(sources);
     let attempts = 0;          // 总尝试次数（仅计数，不保留任何尝试明细）
     let rateLimited = false;   // 是否出现过限流响应（决定上层 HTTP 状态码）
 
