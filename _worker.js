@@ -34,7 +34,7 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
  *   POST /api/check           验证一个链式代理（socks5 / http / https）的出口 IP 与可用性
  *   GET  /api/chain           列出全部链式落地节点
- *   POST /api/chain           添加链式落地节点（自定义代理先验证再写入 KV；CM 代理池条目已验证，直接写入）
+ *   POST /api/chain           添加链式落地节点（携带有效 verifyToken 免重复验证，否则一律由后端重新验证后写入 KV）
  *   DELETE /api/chain?id=...  删除指定 id 的链式落地节点
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
@@ -5047,8 +5047,9 @@ async function readChainNodes(env) {
  * 写路径专用：读取链式节点列表并严格区分「KV 读失败 / 数据损坏」与「空列表」。
  * 只读路径（GET /api/chain、/sub 渲染）继续用容错的 readChainNodes；写路径（添加 / 删除 / 重排）
  * 绝不能把读失败或损坏的 KV 当成空数组回写，否则会覆盖 / 清空存量节点。
- * 规则：键不存在 → {ok:true, nodes:[]}；KV.get 抛错 → {ok:false}；JSON 非法 / 非数组 → {ok:false}。
- * 数组内非法节点逐条丢弃（与只读路径一致）。
+ * 规则：键不存在 → {ok:true, nodes:[]}；KV.get 抛错 → {ok:false}；JSON 非法 / 非数组 → {ok:false}；
+ * 数组内存在无法通过 normalizeChainNode 的条目 → {ok:false}（拒绝写入：若像只读路径那样静默过滤，
+ * 后续整表回写会把损坏条目永久删掉，与「数据损坏时拒绝写入」的约定相悖）。
  * @param {object} env Worker 环境
  * @returns {Promise<{ok: boolean, nodes?: object[], error?: string}>}
  */
@@ -5071,9 +5072,15 @@ async function loadChainNodesForWrite(env) {
         return { ok: false, error: "链式节点数据格式非法（不是数组），已拒绝写入以免覆盖存量" };
     }
     const nodes = [];
-    for (const item of parsed) {
-        const node = normalizeChainNode(item);
-        if (node) nodes.push(node);
+    for (let i = 0; i < parsed.length; i += 1) {
+        const node = normalizeChainNode(parsed[i]);
+        if (!node) {
+            return {
+                ok: false,
+                error: `链式节点数据存在损坏条目（第 ${i + 1} 条），已拒绝写入以免丢失存量；请先在 KV 中修复 ${KV_CHAIN}`,
+            };
+        }
+        nodes.push(node);
     }
     return { ok: true, nodes };
 }
@@ -5148,7 +5155,10 @@ async function chainVerifyKey(env) {
 }
 
 /**
- * 验证凭据的签名原文：域标签 | 协议 | 地址 | 端口 | 用户名 | 密码 | 过期时间。
+ * 验证凭据的签名原文：域标签与各字段组成 JSON 数组后序列化。
+ * 用 JSON 数组而非 `|` 拼接：用户名 / 密码允许包含任意字符（含 `|`），拼接会产生歧义——
+ * 例如 username="a|b", password="c" 与 username="a", password="b|c" 会拼出同一串；
+ * JSON.stringify 对字符串做转义并保留字段边界，不存在分隔符碰撞。
  * proxy 必须已由 parseChainProxyFields 归一化（host 已是规范形态），否则同一代理的
  * 不同写法会得到不同签名。
  * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 代理字段
@@ -5156,7 +5166,15 @@ async function chainVerifyKey(env) {
  * @returns {string} 签名原文
  */
 function chainVerifySigningString(proxy, exp) {
-    return `${CHAIN_VERIFY_SIGN_DOMAIN}|${proxy.protocol}|${proxy.host}|${proxy.port}|${proxy.username}|${proxy.password}|${exp}`;
+    return JSON.stringify([
+        CHAIN_VERIFY_SIGN_DOMAIN,
+        proxy.protocol,
+        proxy.host,
+        proxy.port,
+        proxy.username,
+        proxy.password,
+        exp,
+    ]);
 }
 
 /**
@@ -5249,7 +5267,8 @@ function renderChainProxy(node) {
  * 12.1 代理可用性验证（移植自 demo/check socks5.js，只保留 socks5 / http / https）
  * 流程：经代理 CONNECT www.iplocate.io:443 → TlsClient 握手 → GET /api/lookup → 解析出口信息。
  * 说明：
- *   - TlsClient 的 acceptCertificate 只检查证书非空、记录 sawCert，不校验证书链；
+ *   - TlsClient 的 acceptCertificate 只检查证书非空、记录 sawCert，不校验证书链
+ *     （链式代理均为管理员自有 / 可信来源，此处不校验证书链为有意取舍：最坏只影响可用性判定与出口信息展示，不传输敏感数据）；
  *   - https 代理连接时显式传 insecure: true（跳过证书校验），避免自签 / 过期证书导致不可用；
  *   - 错误文案只保留可读原因，不回传用户名 / 密码等凭据。
  * ------------------------------------------------------------------------- */

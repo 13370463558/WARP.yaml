@@ -45,6 +45,7 @@
             build: 0,
             nodes: [],
             statuses: {},
+            inflight: {},      // 各节点进行中的测试 Promise：同一节点重复触发时复用，避免并发 /api/check 与结果互相覆盖
             itemEls: {},
             testingAll: false,
             autoTested: false,  // 本次页面生命周期是否已执行过「首次加载自动测试」（后续增删触发的加载不再自动测）
@@ -3652,6 +3653,26 @@
     }
 
     /**
+     * 单节点测试入口：同一节点已有测试在途时复用同一个 Promise，避免单节点测试与「全部测试」
+     * 并发打同一节点，导致后返回的结果覆盖先返回的状态与缓存。
+     * @param {object} node 链式节点
+     * @param {boolean} notify 是否弹 toast
+     * @returns {Promise<boolean>} 是否可用
+     */
+    function testChainNode(node, notify) {
+        if (!node || !node.id) return Promise.resolve(false);
+        var running = state.chain.inflight[node.id];
+        if (running) return running;
+        var task = runChainNodeTest(node, notify);
+        var cleanup = function () {
+            if (state.chain.inflight[node.id] === task) delete state.chain.inflight[node.id];
+        };
+        task.then(cleanup, cleanup);
+        state.chain.inflight[node.id] = task;
+        return task;
+    }
+
+    /**
      * 对单个已保存节点做可用性测试：失败最多尝试 CHAIN_TEST_MAX_ATTEMPTS（3）次，
      * 任一次成功即判可用，三次都失败才写入 fail（错误取最后一次失败原因）。
      * 结果（ok / fail）写入 5 分钟 localStorage 缓存；notify=true 时弹 toast。
@@ -3659,7 +3680,7 @@
      * @param {boolean} notify 是否弹 toast
      * @returns {Promise<boolean>} 是否可用
      */
-    async function testChainNode(node, notify) {
+    async function runChainNodeTest(node, notify) {
         if (!node || !state.chain.enabled) return false;
         var attempt = 1;
         var last = null;
