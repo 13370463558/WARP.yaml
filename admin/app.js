@@ -49,6 +49,9 @@
             testingAll: false,
             autoTested: false,  // 本次页面生命周期是否已执行过「首次加载自动测试」（后续增删触发的加载不再自动测）
             reordering: false,  // 拖拽排序的 PATCH 进行中（期间禁止再次拖拽）
+            removed: [],        // 已删除待撤回的节点：[{node, index, status, restoring}]，仅存当前页面内存（刷新即消失）
+            confirmDeleteId: "",   // 已进入「确定」二次确认态的节点 id
+            confirmDeleteTimer: 0, // 二次确认自动复位定时器
             modalOpen: false,
             mode: "custom",
             checkPassed: false,
@@ -2005,6 +2008,8 @@
     var CHAIN_AUTOSCROLL_STEP = 16;
     var CHAIN_GHOST_OFFSET = 28;
     var CHAIN_FLIP_MS = 200;
+    /* 行内二次确认：点「删除」变「确定」，超过该时长未再点自动还原 */
+    var CHAIN_DELETE_CONFIRM_MS = 4000;
 
     /* 按压态：{pointerId, id, mode(mouse|touch), x0, y0, card, timer} */
     var chainPress = null;
@@ -2425,7 +2430,8 @@
         if (!chainEl.summary) return;
         var nodes = state.chain.nodes;
         var total = nodes.length;
-        if (!total) {
+        var removedCount = Array.isArray(state.chain.removed) ? state.chain.removed.length : 0;
+        if (!total && !removedCount) {
             // 空态由 #chain-empty 承载（图标 + 标题 + 描述），摘要整行隐藏以避免两句同义文案叠加
             if (chainEl.meta) chainEl.meta.hidden = true;
             chainEl.summary.hidden = true;
@@ -2443,9 +2449,10 @@
                 if (st.state === "ok") ok += 1;
             }
         }
-        var text = "已添加 " + total + " 个链式落地节点";
+        var text = total > 0 ? "已添加 " + total + " 个链式落地节点" : "暂无在位链式节点";
         if (extra) text += " · " + extra;
         else if (tested > 0) text += " · 可用 " + ok + "/" + tested;
+        if (removedCount > 0) text += " · 已删除 " + removedCount + " 个待撤回";
         chainEl.summary.textContent = text;
     }
 
@@ -2504,6 +2511,8 @@
                 ? node.classList.contains("chain-card")
                 : String(node.className || "").indexOf("chain-card") >= 0;
             if (!isCard) continue;
+            /* 已删除待撤回的灰卡不参与拖拽 / 落位计算 / FLIP */
+            if (node.classList && typeof node.classList.contains === "function" && node.classList.contains("is-removed")) continue;
             if (typeof node.getAttribute !== "function" || !node.getAttribute("data-chain-id")) continue;
             out.push(node);
         }
@@ -2975,6 +2984,8 @@
         var card = t.closest(".chain-card");
         if (!card) return;
         if (chainEl.list && typeof chainEl.list.contains === "function" && !chainEl.list.contains(card)) return;
+        if (card.classList && typeof card.classList.contains === "function" && card.classList.contains("is-removed")) return;
+        chainClearDeleteConfirm();
         var id = card.getAttribute("data-chain-id");
         var node = findChainNodeById(id);
         if (!node) return;
@@ -3104,6 +3115,7 @@
         if (chainDragState || chainPress) return;
         var node = findChainNodeById(id);
         if (!node) return;
+        chainClearDeleteConfirm();
         var card = chainCardElById(id);
         var h = card && isFinite(Number(card.offsetHeight)) ? Number(card.offsetHeight) : 0;
         chainSetRootVar("--slot-h", h + "px");
@@ -3292,6 +3304,7 @@
         var d = chainDragState;
         if (!d) {
             if (chainPress && (ev.key === "Escape" || ev.keyCode === 27)) chainCancelPress();
+            else if (state.chain.confirmDeleteId && (ev.key === "Escape" || ev.keyCode === 27)) chainClearDeleteConfirm();
             return;
         }
         if (d.mode === "keyboard") {
@@ -3452,7 +3465,10 @@
         var btnTestText = document.createElement("span");
         btnTestText.textContent = "测试";
         btnTest.appendChild(btnTestText);
-        btnTest.addEventListener("click", runSafely(function () { return testChainNode(node, true); }));
+        btnTest.addEventListener("click", runSafely(function () {
+            chainClearDeleteConfirm();
+            return testChainNode(node, true);
+        }));
         side.appendChild(btnTest);
 
         var btnDel = document.createElement("button");
@@ -3463,7 +3479,7 @@
         var btnDelText = document.createElement("span");
         btnDelText.textContent = "删除";
         btnDel.appendChild(btnDelText);
-        btnDel.addEventListener("click", runSafely(function () { return deleteChainNode(node); }));
+        btnDel.addEventListener("click", runSafely(function () { return chainOnDeleteClick(node); }));
         side.appendChild(btnDel);
 
         item.appendChild(side);
@@ -3485,7 +3501,8 @@
         chainEl.list.textContent = "";
         state.chain.itemEls = {};
         var nodes = Array.isArray(state.chain.nodes) ? state.chain.nodes : [];
-        if (!nodes.length) {
+        var removed = Array.isArray(state.chain.removed) ? state.chain.removed : [];
+        if (!nodes.length && !removed.length) {
             if (chainEl.empty) chainEl.empty.hidden = false;
             updateChainSummary();
             return;
@@ -3498,6 +3515,8 @@
             chainEl.list.appendChild(buildChainItem(node, displayIndex));
             displayIndex += 1;
         }
+        /* 已删除待撤回的灰卡：按删除前的位置注入（不参与排序 / 不写入 itemEls） */
+        chainInjectRemovedCards();
         updateChainSummary();
     }
 
@@ -3736,42 +3755,352 @@
         await runChainTestBatch(nodes, { auto: false });
     }
 
-    async function deleteChainNode(node) {
-        if (!state.chain.enabled || !node) return;
-        var confirmed = false;
-        try {
-            confirmed = await openConfirm({
-                kicker: "Delete Chain Proxy",
-                title: "删除链式落地节点",
-                desc: "将从订阅中移除「" + node.name + "」，并同步更新「🏠 落地选择」分组。",
-                icon: "i-trash",
-                cancelText: "取消",
-                confirmText: "删除",
-                confirmClass: "btn-danger-solid"
-            });
-        } catch (e) {
-            confirmed = false;
+    /* ---------- 删除：行内二次确认（删除 → 确定）→ 灰卡保留 → 撤回图标恢复 ---------- */
+
+    /** 把某节点的删除按钮还原为默认「删除」样式（红色描边 + i-trash）。 */
+    function chainResetDeleteButton(id) {
+        var refs = state.chain.itemEls[id];
+        if (!refs || !refs.btnDel) return;
+        var btn = refs.btnDel;
+        btn.className = "mini-btn is-danger";
+        btn.textContent = "";
+        btn.appendChild(chainIcon("i-trash"));
+        var label = document.createElement("span");
+        label.textContent = "删除";
+        btn.appendChild(label);
+        btn.disabled = false;
+        var node = findChainNodeById(id);
+        if (node) btn.setAttribute("aria-label", "删除 " + String(node.name || ""));
+    }
+
+    /** 把某节点的删除按钮切换为确认态「确定」（红色实心 + i-check）。 */
+    function chainSetDeleteBtnConfirm(node) {
+        var refs = node && node.id ? state.chain.itemEls[node.id] : null;
+        if (!refs || !refs.btnDel) return;
+        var btn = refs.btnDel;
+        btn.className = "mini-btn is-confirm";
+        btn.textContent = "";
+        btn.appendChild(chainIcon("i-check"));
+        var label = document.createElement("span");
+        label.textContent = "确定";
+        btn.appendChild(label);
+        btn.disabled = false;
+        btn.setAttribute("aria-label", "确认删除 " + String(node.name || ""));
+    }
+
+    /** 取消「确定」二次确认态（复位按钮并清除定时器）。 */
+    function chainClearDeleteConfirm() {
+        if (state.chain.confirmDeleteTimer) {
+            try { window.clearTimeout(state.chain.confirmDeleteTimer); } catch (e) { /* 忽略 */ }
+            state.chain.confirmDeleteTimer = 0;
         }
-        if (!confirmed) return;
+        var id = state.chain.confirmDeleteId;
+        state.chain.confirmDeleteId = "";
+        if (!id) return;
+        chainResetDeleteButton(id);
+    }
+
+    /**
+     * 点击「删除」按钮：第一次只把按钮变「确定」（不发请求，4s 未再点自动还原）；
+     * 第二次点击「确定」才真正删除。
+     */
+    function chainOnDeleteClick(node) {
+        if (!state.chain.enabled || !node || !node.id) return;
+        if (chainDragState || chainPress) return;
+        if (state.chain.confirmDeleteId !== node.id) {
+            chainClearDeleteConfirm();
+            state.chain.confirmDeleteId = node.id;
+            chainSetDeleteBtnConfirm(node);
+            var targetId = node.id;
+            try {
+                state.chain.confirmDeleteTimer = window.setTimeout(function () {
+                    if (state.chain.confirmDeleteId === targetId) chainClearDeleteConfirm();
+                }, CHAIN_DELETE_CONFIRM_MS);
+            } catch (e) {
+                state.chain.confirmDeleteTimer = 0;
+            }
+            return;
+        }
+        chainClearDeleteConfirm();
+        deleteChainNode(node);
+    }
+
+    /**
+     * 真正删除节点：发 DELETE 到后端；成功后**不从列表移除**，而是转为「已删除待撤回」灰卡。
+     * 待撤回信息只保存在当前页面内存（state.chain.removed），刷新页面后自然消失。
+     */
+    async function deleteChainNode(node) {
+        if (!state.chain.enabled || !node || !node.id) return;
+        var idx = chainIndexOfNodeId(node.id);
+        if (idx < 0) return;
+        var refs = state.chain.itemEls[node.id];
+        if (refs && refs.btnDel) refs.btnDel.disabled = true;
         var r;
         try {
             r = await api("/api/chain?id=" + encodeURIComponent(node.id), { method: "DELETE" });
         } catch (e) {
-            toast("删除失败：" + chainErrText(e), "err");
-            log("删除链式节点失败：" + chainErrText(e), "err");
+            var failMsg = chainErrText(e);
+            toast("删除失败：" + failMsg, "err");
+            log("删除链式节点失败：" + failMsg, "err");
+            chainResetDeleteButton(node.id);
+            updateChainItem(node);
             return;
         }
         if (!r.ok || !r.body || r.body.ok !== true) {
             var msg = r.body && r.body.error ? r.body.error : errOf(r);
             toast("删除失败：" + msg, "err");
             log("删除链式节点失败：" + msg, "err");
+            chainResetDeleteButton(node.id);
+            updateChainItem(node);
             return;
         }
+        /* 后端已删：前端保留为灰卡（可撤回），不调用 loadChainList（避免灰卡被清掉） */
+        var curIdx = chainIndexOfNodeId(node.id);
+        if (curIdx < 0) curIdx = idx;
+        var st = state.chain.statuses[node.id] || null;
+        var snapshot = null;
+        if (st && (st.state === "ok" || st.state === "fail")) {
+            snapshot = {};
+            for (var k in st) {
+                if (Object.prototype.hasOwnProperty.call(st, k)) snapshot[k] = st[k];
+            }
+        }
+        state.chain.nodes = state.chain.nodes.filter(function (n) { return !n || n.id !== node.id; });
+        state.chain.removed.push({ node: node, index: curIdx, status: snapshot, restoring: false });
         delete state.chain.statuses[node.id];
         chainCacheDrop(node.id);
-        log("已删除链式节点「" + node.name + "」", "ok");
-        toast("已删除「" + node.name + "」", "ok");
-        await loadChainList();
+        log("已删除链式节点「" + node.name + "」（可在卡片上撤回）", "ok");
+        toast("已删除「" + node.name + "」· 点卡片右侧撤回按钮可恢复", "ok");
+        renderChainList();
+        renderCmList();
+    }
+
+    /** 把已删除待撤回的灰卡按原位置注入列表（不参与拖拽 / 落位计算 / itemEls）。 */
+    function chainInjectRemovedCards() {
+        if (!chainEl.list) return;
+        var removed = Array.isArray(state.chain.removed) ? state.chain.removed : [];
+        if (!removed.length) return;
+        var ordered = removed.slice().sort(function (a, b) { return (Number(a.index) || 0) - (Number(b.index) || 0); });
+        for (var i = 0; i < ordered.length; i += 1) {
+            var entry = ordered[i];
+            if (!entry || !entry.node) continue;
+            var el = buildRemovedChainCard(entry);
+            if (!el) continue;
+            var kids = chainEl.list.children || [];
+            var at = Math.max(0, Math.min(Number(entry.index) || 0, kids.length));
+            var ref = kids[at] || null;
+            if (typeof chainEl.list.insertBefore === "function") chainEl.list.insertBefore(el, ref);
+            else chainEl.list.appendChild(el);
+        }
+    }
+
+    /** 构建「已删除待撤回」灰卡：整卡灰显、不可拖 / 不可测 / 不可复制，仅保留撤回图标按钮。 */
+    function buildRemovedChainCard(entry) {
+        var node = entry && entry.node ? entry.node : null;
+        if (!node || !node.id) return null;
+        var item = document.createElement("article");
+        item.className = "chain-card is-removed";
+        item.setAttribute("data-chain-id", node.id);
+        item.setAttribute("data-chain-removed", "1");
+        item.setAttribute("role", "listitem");
+        /* 注意：不能在整卡上设 aria-disabled="true"——会传播给卡片内仍可用的「撤回」按钮，导致读屏 / 自动化把撤回也当成禁用 */
+        item.setAttribute("aria-label", "已删除「" + String(node.name || "") + "」，可点击撤回按钮恢复");
+        var handle = chainDragHandle();
+        if (handle.removeAttribute) handle.removeAttribute("title");
+        item.appendChild(handle);
+
+        var tile = document.createElement("span");
+        tile.className = "proto-tile";
+        var protoText = String(node.protocol || "").toUpperCase();
+        tile.textContent = protoText;
+        tile.setAttribute("aria-label", "协议 " + protoText);
+        item.appendChild(tile);
+
+        var body = document.createElement("div");
+        body.className = "chain-card-body";
+        var top = document.createElement("div");
+        top.className = "chain-card-top";
+        var name = document.createElement("span");
+        name.className = "chain-name";
+        name.textContent = node.name;
+        top.appendChild(name);
+
+        var isCm = node.source === "cm";
+        var source = document.createElement("span");
+        source.className = "tag-src " + (isCm ? "is-cm" : "is-custom");
+        source.appendChild(chainIcon(isCm ? "i-pool" : "i-plug"));
+        var sourceText = document.createElement("span");
+        sourceText.textContent = isCm ? "CM 代理池" : "自定义";
+        source.appendChild(sourceText);
+        top.appendChild(source);
+
+        if (node.username) {
+            var authTag = document.createElement("span");
+            authTag.className = "tag-src is-auth";
+            authTag.setAttribute("title", "已配置账密认证");
+            authTag.setAttribute("aria-label", "账密认证");
+            authTag.appendChild(chainIcon("i-key"));
+            top.appendChild(authTag);
+        }
+        var removedTag = document.createElement("span");
+        removedTag.className = "tag-src is-removed";
+        removedTag.textContent = "已删除";
+        top.appendChild(removedTag);
+        body.appendChild(top);
+
+        var meta = document.createElement("div");
+        meta.className = "chain-card-meta";
+        var st = entry.status || null;
+        chainFillIpLine(meta, st);
+        if (st && st.state === "ok" && st.ip) {
+            var geo = chainGeoNode(st);
+            if (geo) meta.appendChild(geo);
+        }
+        /* 灰卡里的复制胶囊不可点 */
+        var metaBtns = typeof meta.querySelectorAll === "function" ? meta.querySelectorAll("button") : [];
+        for (var mb = 0; mb < metaBtns.length; mb += 1) {
+            metaBtns[mb].disabled = true;
+            metaBtns[mb].tabIndex = -1;
+            if (metaBtns[mb].removeAttribute) metaBtns[mb].removeAttribute("data-ip");
+        }
+        body.appendChild(meta);
+        item.appendChild(body);
+
+        var side = document.createElement("div");
+        side.className = "chain-side";
+
+        var status = document.createElement("span");
+        status.className = "chip chain-status is-muted";
+        status.setAttribute("title", "已删除，可点右侧撤回按钮恢复");
+        var dot = document.createElement("span");
+        dot.className = "chip-dot";
+        dot.setAttribute("aria-hidden", "true");
+        status.appendChild(dot);
+        var statusText = document.createElement("span");
+        statusText.className = "chain-status-text";
+        statusText.textContent = "已删除";
+        status.appendChild(statusText);
+        side.appendChild(status);
+
+        var btnTest = document.createElement("button");
+        btnTest.type = "button";
+        btnTest.className = "mini-btn";
+        btnTest.disabled = true;
+        btnTest.tabIndex = -1;
+        btnTest.setAttribute("aria-label", "测试（已删除，不可用）");
+        btnTest.appendChild(chainIcon("i-refresh"));
+        var btnTestText = document.createElement("span");
+        btnTestText.textContent = "测试";
+        btnTest.appendChild(btnTestText);
+        side.appendChild(btnTest);
+
+        var btnUndo = document.createElement("button");
+        btnUndo.type = "button";
+        btnUndo.className = "mini-btn is-undo";
+        btnUndo.setAttribute("data-chain-undo", "1");
+        btnUndo.setAttribute("aria-label", "撤回删除 " + String(node.name || ""));
+        btnUndo.setAttribute("title", entry.restoring ? "正在撤回…" : "撤回删除");
+        if (entry.restoring) {
+            btnUndo.disabled = true;
+            var spin = document.createElement("span");
+            spin.className = "chip-spin";
+            spin.setAttribute("aria-hidden", "true");
+            btnUndo.appendChild(spin);
+            var restoringText = document.createElement("span");
+            restoringText.textContent = "撤回中…";
+            btnUndo.appendChild(restoringText);
+        } else {
+            btnUndo.appendChild(chainIcon("i-undo"));
+            var undoText = document.createElement("span");
+            undoText.textContent = "撤回";
+            btnUndo.appendChild(undoText);
+            btnUndo.addEventListener("click", runSafely(function () { return restoreChainNode(entry); }));
+        }
+        side.appendChild(btnUndo);
+
+        item.appendChild(side);
+        return item;
+    }
+
+    /**
+     * 撤回删除：用原节点数据重新 POST /api/chain 恢复（custom 会由后端重新验证；cm 用去掉尾部序号的名字作 baseName）。
+     * 成功后按原位置插回 state.chain.nodes 并沿用已保存的测试状态；非末尾时再 PATCH 顺序回到原位。
+     */
+    async function restoreChainNode(entry) {
+        if (!state.chain.enabled || !entry || !entry.node || entry.restoring) return;
+        var node = entry.node;
+        var payload;
+        if (node.source === "cm") {
+            var baseName = String(node.name || "").replace(/-\d+$/, "").trim();
+            if (!baseName) {
+                toast("撤回失败：无法还原 CM 节点名称", "err");
+                return;
+            }
+            payload = {
+                source: "cm",
+                baseName: baseName,
+                protocol: node.protocol,
+                host: node.host,
+                port: node.port,
+                username: node.username || "",
+                password: node.password || ""
+            };
+        } else {
+            payload = {
+                source: "custom",
+                name: node.name,
+                protocol: node.protocol,
+                host: node.host,
+                port: node.port,
+                username: node.username || "",
+                password: node.password || ""
+            };
+        }
+        entry.restoring = true;
+        renderChainList();
+        var r = null;
+        var failed = "";
+        try {
+            r = await api("/api/chain", { method: "POST", body: payload });
+        } catch (e) {
+            failed = chainErrText(e);
+        }
+        if (failed || !r || !r.ok || !r.body || r.body.ok !== true) {
+            var msg = failed || (r && r.body && r.body.error ? r.body.error : errOf(r || { status: "?" }));
+            entry.restoring = false;
+            renderChainList();
+            toast("撤回失败：" + msg, "err");
+            log("撤回删除节点失败：" + msg, "err");
+            return;
+        }
+        var saved = r.body.node;
+        if (!saved || !saved.id) {
+            entry.restoring = false;
+            renderChainList();
+            toast("撤回失败：后端返回异常", "err");
+            return;
+        }
+        state.chain.removed = state.chain.removed.filter(function (it) { return it !== entry; });
+        var pos = Math.max(0, Math.min(Number(entry.index) || 0, state.chain.nodes.length));
+        state.chain.nodes.splice(pos, 0, saved);
+        if (entry.status) state.chain.statuses[saved.id] = entry.status;
+        log("已撤回删除并恢复链式节点「" + saved.name + "」", "ok");
+        toast("已恢复「" + saved.name + "」", "ok");
+        renderChainList();
+        renderCmList();
+        /* 后端把恢复的节点追加在末尾：不在末尾时 PATCH 顺序回到原位置（失败只记日志，退化为末尾） */
+        if (pos < state.chain.nodes.length - 1) {
+            var order = [];
+            for (var i = 0; i < state.chain.nodes.length; i += 1) order.push(state.chain.nodes[i].id);
+            try {
+                var pr = await api("/api/chain", { method: "PATCH", body: { order: order } });
+                if (!pr || !pr.ok || !pr.body || pr.body.ok !== true) {
+                    log("恢复节点原位置失败：顺序已退化为末尾", "err");
+                }
+            } catch (e2) {
+                log("恢复节点原位置失败：" + chainErrText(e2), "err");
+            }
+        }
     }
 
     /* ---------- 校验 / 提示工具（表单） ---------- */
@@ -4505,7 +4834,7 @@
     }
 
     /** 探测耗时说明（CM 面板与链式面板共用口径：只表示可用性，不代表实际速度）。 */
-    var CHAIN_MS_NOTE = "毫秒数为 Cloudflare 边缘节点到代理的探测耗时，仅用于判断节点是否可用，不代表实际使用速度。";
+    var CHAIN_MS_NOTE = "毫秒数仅表示可用，不代表实际速度。";
 
     /** 顶部汇总：共 N 个代理 · M 个地区；并常驻探测耗时说明。 */
     function updateCmSummary(total, regionCount, failedProtocols) {
