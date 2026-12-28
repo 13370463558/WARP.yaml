@@ -1,5 +1,3 @@
-import { connect } from "cloudflare:sockets";
-
 const Version = '1.0', Build = '2026-12-27 16:03:10';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
@@ -7241,6 +7239,8 @@ export default {
         }
     },
 };
+
+import { connect } from "cloudflare:sockets";
 
 // 供本机自检脚本复用（不参与线上路由）
 export {
