@@ -1,4 +1,4 @@
-const Version = '1.0', Build = '2026-12-29 03:01:45';
+const Version = '1.0', Build = '2026-12-29 03:42:23';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -2512,6 +2512,8 @@ function GetAmneziaWG(dev, endpoint, name = PROTOCOL_AWG) {
  * @param {string|{ip?: string, port?: number|string}|null|undefined} endpoint
  *        连接端点："ip" / "ip:port" / {ip, port}；省略时用 dev.serverV4 || 162.159.198.2，
  *        端口缺失/非法时回退 CFG.masquePort || 443（不再取 dev.ports[0]）。
+ * ip / ipv6 输出裸地址（不带掩码，缺省回退 172.16.0.2），与 GetAmneziaWG 的裸 IP 写法一致。
+ *
  * @param {string} name 节点名
  * @param {"quic"|"h2"} network 传输网络
  * @returns {string} YAML 列表项文本（首字符为 "\n"）
@@ -2521,7 +2523,11 @@ function masqueNode(dev, endpoint, name, network) {
     const protocol = network === "h2" ? PROTOCOL_H2 : PROTOCOL_H3;
     const fallback = defaultEndpoint(protocol, dev);
     const target = parseEndpoint(endpoint, fallback.port, fallback);
-    const v6 = CFG.enableIpv6 && dev.addressV6 ? `\n    ipv6: ${withMask(dev.addressV6, "/128")}` : "";
+    // ip / ipv6 去掉掩码输出裸地址：mihomo 对无 "/" 的 ip / ipv6 会自动补 /32 / /128，
+    // 最终前缀解析不变，同时兼容按裸 IP 校验 ip 字段的客户端（如 iOS Karing，issue #32）
+    const ip = String(dev.addressV4 || "").split("/")[0].trim() || "172.16.0.2";
+    const ipv6 = CFG.enableIpv6 && dev.addressV6 ? String(dev.addressV6).split("/")[0].trim() : "";
+    const v6 = ipv6 ? `\n    ipv6: ${ipv6}` : "";
     return `
   - name: ${JSON.stringify(String(name))}
     type: masque
@@ -2531,7 +2537,7 @@ function masqueNode(dev, endpoint, name, network) {
     sni: ${随机SNI域名()}
     private-key: "${dev.privateKey}"
     public-key: "${dev.publicKey}"${v6}
-    ip: ${withMask(dev.addressV4, "/32")}
+    ip: ${ip}
     congestion-controller: bbr
     ip-stack:
       mode: auto
