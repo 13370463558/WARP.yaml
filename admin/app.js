@@ -47,6 +47,8 @@
             statuses: {},
             itemEls: {},
             testingAll: false,
+            autoTested: false,  // 本次页面生命周期是否已执行过「首次加载自动测试」（后续增删触发的加载不再自动测）
+            reordering: false,  // 拖拽排序的 PATCH 进行中（期间禁止再次拖拽）
             modalOpen: false,
             mode: "custom",
             checkPassed: false,
@@ -1957,12 +1959,24 @@
     var CHAIN_WARP_LABELS = ["AmneziaWG", "MASQUE_H2", "MASQUE_H3"];
     var CHAIN_WARP_NAME_RE = /^(?:AmneziaWG|MASQUE_H2|MASQUE_H3)(?:-\d+)+$/;
     var CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
-    /* CM 池条目验证并发度 / 已添加节点一键测试并发度 */
+    /* CM 池条目验证并发度 / 已添加节点全部测试并发度 */
     var CHAIN_CM_CHECK_WORKERS = 6;
     var CHAIN_TEST_ALL_WORKERS = 4;
+    /* 单节点测试容错：同一次测试最多尝试 3 次（任一次成功即判可用），失败间隔 400ms */
+    var CHAIN_TEST_MAX_ATTEMPTS = 3;
+    var CHAIN_TEST_RETRY_DELAY = 400;
+    /* 测试结果浏览器缓存：localStorage 键 + 有效期 5 分钟（只存 ok / fail，不存 testing） */
+    var CHAIN_TEST_CACHE_KEY = "warp.chain.test.cache.v1";
+    var CHAIN_TEST_CACHE_TTL = 5 * 60 * 1000;
 
     var chainEl = {};
     var chainKeydownBound = false;
+    var chainDragDocBound = false;
+
+    /* 拖拽排序状态：拖拽中源节点 id / 源卡片元素 / 当前悬停目标 id / 插入位置（before|after） */
+    var chainDrag = { id: "", el: null, overId: "", place: "" };
+    /* 鼠标按下位置落在按钮等控件上：抬手前不允许起拖（避免点按钮误触发拖拽） */
+    var chainHoldControl = false;
 
     /** 缓存链式管理相关 DOM（脚本位于 body 尾部，调用时节点已存在）。 */
     function cacheChainEls() {
@@ -2044,6 +2058,95 @@
         loadChainList();
     }
 
+    /* ---------- 测试结果缓存（localStorage，5 分钟有效期） ---------- */
+
+    /** 读取缓存映射；localStorage 不可用 / 内容损坏 / 非普通对象一律降级为空映射（不抛错）。 */
+    function chainCacheReadAll() {
+        try {
+            if (!window || !window.localStorage) return {};
+            var raw = window.localStorage.getItem(CHAIN_TEST_CACHE_KEY);
+            if (!raw) return {};
+            var data = JSON.parse(raw);
+            if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+            return data;
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function chainCacheSaveAll(map) {
+        try {
+            if (!window || !window.localStorage) return;
+            window.localStorage.setItem(CHAIN_TEST_CACHE_KEY, JSON.stringify(map || {}));
+        } catch (e) {
+            /* 隐私模式 / 配额不足：缓存仅在本次内存生效 */
+        }
+    }
+
+    /**
+     * 把一条缓存记录归一化成测试状态；超过 5 分钟有效期、时间戳异常或结构非法返回 null。
+     * @param {any} entry 缓存条目 {ts, status}
+     * @param {number} [now] 当前时间戳（毫秒），缺省取 Date.now()
+     * @returns {object|null} 可用的测试状态（仅 ok / fail）
+     */
+    function chainCacheEntryStatus(entry, now) {
+        if (!entry || typeof entry !== "object") return null;
+        var ts = Number(entry.ts);
+        var current = typeof now === "number" ? now : Date.now();
+        if (!isFinite(ts) || ts <= 0) return null;
+        var age = current - ts;
+        if (age < 0 || age > CHAIN_TEST_CACHE_TTL) return null;
+        var st = entry.status;
+        if (!st || typeof st !== "object") return null;
+        if (st.state === "ok") {
+            return {
+                state: "ok",
+                ms: Number(st.ms) || 0,
+                error: "",
+                ip: typeof st.ip === "string" ? st.ip : "",
+                country: typeof st.country === "string" ? st.country : ""
+            };
+        }
+        if (st.state === "fail") {
+            return { state: "fail", ms: 0, error: st.error ? String(st.error) : "验证失败" };
+        }
+        return null;
+    }
+
+    /** 把一次测试结果写入缓存（仅 ok / fail；testing 状态不缓存）。 */
+    function chainCacheStoreResult(id, status) {
+        if (!id || !status) return;
+        if (status.state !== "ok" && status.state !== "fail") return;
+        var map = chainCacheReadAll();
+        if (status.state === "ok") {
+            map[id] = {
+                ts: Date.now(),
+                status: {
+                    state: "ok",
+                    ms: Number(status.ms) || 0,
+                    error: "",
+                    ip: status.ip ? String(status.ip) : "",
+                    country: status.country ? String(status.country) : ""
+                }
+            };
+        } else {
+            map[id] = {
+                ts: Date.now(),
+                status: { state: "fail", ms: 0, error: status.error ? String(status.error) : "验证失败" }
+            };
+        }
+        chainCacheSaveAll(map);
+    }
+
+    /** 删除单个节点的缓存（节点被删除时调用）。 */
+    function chainCacheDrop(id) {
+        if (!id) return;
+        var map = chainCacheReadAll();
+        if (!Object.prototype.hasOwnProperty.call(map, id)) return;
+        delete map[id];
+        chainCacheSaveAll(map);
+    }
+
     /* ---------- 已添加节点列表 ---------- */
 
     function findChainNodeById(id) {
@@ -2064,7 +2167,18 @@
     function chainStatusInfo(node) {
         var st = node && node.id ? state.chain.statuses[node.id] : null;
         if (!st) return { state: "idle", text: "未测", cls: "is-muted", full: "尚未测试" };
-        if (st.state === "testing") return { state: "testing", text: "测试中…", cls: "is-warn", full: "正在验证代理可用性" };
+        if (st.state === "testing") {
+            var attempt = Number(st.attempt) || 0;
+            if (attempt > 1) {
+                return {
+                    state: "testing",
+                    text: "测试中（" + attempt + "/" + CHAIN_TEST_MAX_ATTEMPTS + "）…",
+                    cls: "is-warn",
+                    full: "正在验证代理可用性（第 " + attempt + "/" + CHAIN_TEST_MAX_ATTEMPTS + " 次尝试）"
+                };
+            }
+            return { state: "testing", text: "测试中…", cls: "is-warn", full: "正在验证代理可用性" };
+        }
         if (st.state === "ok") {
             var ms = Number(st.ms) || 0;
             var full = "可用 · " + ms + " ms" + (st.ip ? " · 出口 IP " + st.ip : "") + (st.country ? " · " + st.country : "");
@@ -2087,6 +2201,11 @@
         var busy = info.state === "testing";
         if (refs.btnTest) refs.btnTest.disabled = busy || state.chain.testingAll;
         if (refs.btnDel) refs.btnDel.disabled = busy;
+        if (refs.root) {
+            /* 测试中 / 已有测试批次在跑 / 正在保存顺序时禁止起拖 */
+            var draggable = !busy && !state.chain.testingAll && !state.chain.reordering;
+            refs.root.setAttribute("draggable", draggable ? "true" : "false");
+        }
     }
 
     function updateChainSummary(extra) {
@@ -2115,10 +2234,226 @@
         chainEl.summary.textContent = text;
     }
 
+    /* ---------- 拖拽排序 ---------- */
+
+    /** 事件目标是否落在按钮 / 链接 / 表单控件上（这些位置按下时不允许起拖）。 */
+    function chainIsControlTarget(target) {
+        if (!target) return false;
+        if (typeof target.closest === "function") {
+            return !!target.closest("button, a, input, select, textarea, label");
+        }
+        return false;
+    }
+
+    /** 拖拽手柄：内联 2×3 圆点（不依赖 sprite，颜色继承 currentColor）。 */
+    function chainDragHandle() {
+        var wrap = document.createElement("span");
+        wrap.className = "chain-drag";
+        wrap.setAttribute("aria-hidden", "true");
+        wrap.setAttribute("title", "拖拽调整排序");
+        var svg = document.createElementNS(SVG_NS, "svg");
+        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("aria-hidden", "true");
+        var points = [[5, 4], [11, 4], [5, 8], [11, 8], [5, 12], [11, 12]];
+        for (var i = 0; i < points.length; i += 1) {
+            var dot = document.createElementNS(SVG_NS, "circle");
+            dot.setAttribute("cx", String(points[i][0]));
+            dot.setAttribute("cy", String(points[i][1]));
+            dot.setAttribute("r", "1.35");
+            svg.appendChild(dot);
+        }
+        wrap.appendChild(svg);
+        return wrap;
+    }
+
+    /** 按指针相对目标卡片中线位置判定插前 / 插后（无法测量时按插后处理）。 */
+    function chainCardPlace(item, ev) {
+        try {
+            var rect = item && typeof item.getBoundingClientRect === "function" ? item.getBoundingClientRect() : null;
+            if (rect && isFinite(rect.top) && isFinite(rect.height) && rect.height > 0) {
+                var y = ev && typeof ev.clientY === "number" ? ev.clientY : rect.top;
+                return y < rect.top + rect.height / 2 ? "before" : "after";
+            }
+        } catch (e) {
+            /* 测量失败 → 按插后处理 */
+        }
+        return "after";
+    }
+
+    /** 清除全部卡片上的插入位置提示样式。 */
+    function chainClearDropHints() {
+        for (var id in state.chain.itemEls) {
+            if (!Object.prototype.hasOwnProperty.call(state.chain.itemEls, id)) continue;
+            var refs = state.chain.itemEls[id];
+            if (refs && refs.root && refs.root.classList) {
+                refs.root.classList.remove("is-drop-before");
+                refs.root.classList.remove("is-drop-after");
+            }
+        }
+        chainDrag.overId = "";
+        chainDrag.place = "";
+    }
+
+    /** 在目标卡片上显示插入位置提示（before / after）；同一目标重复调用不重复改样式。 */
+    function chainSetDropHint(targetId, place) {
+        var nextPlace = place === "before" ? "before" : "after";
+        if (chainDrag.overId === targetId && chainDrag.place === nextPlace) return;
+        chainClearDropHints();
+        if (!targetId) return;
+        chainDrag.overId = targetId;
+        chainDrag.place = nextPlace;
+        var refs = state.chain.itemEls[targetId];
+        if (refs && refs.root && refs.root.classList) {
+            refs.root.classList.add(nextPlace === "before" ? "is-drop-before" : "is-drop-after");
+        }
+    }
+
+    /** 结束拖拽：清除「拖拽中」与插入位置提示样式，复位全部拖拽状态。 */
+    function chainEndDrag() {
+        var dragging = chainDrag.el;
+        if (dragging && dragging.classList) dragging.classList.remove("is-dragging");
+        chainClearDropHints();
+        chainDrag.id = "";
+        chainDrag.el = null;
+        chainHoldControl = false;
+    }
+
+    function chainBeginDrag(node, item, ev) {
+        if (!node || !node.id || !item) return;
+        chainDrag.id = node.id;
+        chainDrag.el = item;
+        chainDrag.overId = "";
+        chainDrag.place = "";
+        if (item.classList) item.classList.add("is-dragging");
+        if (ev && ev.dataTransfer) {
+            try {
+                ev.dataTransfer.effectAllowed = "move";
+                ev.dataTransfer.setData("text/plain", String(node.id));
+            } catch (e) {
+                /* 某些实现 dataTransfer 只读：忽略，不影响本页内拖拽 */
+            }
+        }
+    }
+
+    function chainHandleDragOver(node, item, ev) {
+        if (!chainDrag.id || !state.chain.enabled) return;
+        if (state.chain.testingAll || state.chain.reordering) return;
+        if (ev && ev.preventDefault) ev.preventDefault();
+        if (node && node.id === chainDrag.id) {
+            /* 拖回自身：不显示插入提示（放回时视为无变化） */
+            chainClearDropHints();
+            return;
+        }
+        if (ev && ev.dataTransfer) {
+            try {
+                ev.dataTransfer.dropEffect = "move";
+            } catch (e) {
+                /* 只读 dataTransfer：忽略 */
+            }
+        }
+        chainSetDropHint(node ? node.id : "", chainCardPlace(item, ev));
+    }
+
+    function chainHandleDragLeave(node, item, ev) {
+        if (!chainDrag.id) return;
+        if (ev && ev.relatedTarget && item && typeof item.contains === "function" && item.contains(ev.relatedTarget)) return;
+        if (node && chainDrag.overId === node.id) chainClearDropHints();
+    }
+
+    function chainHandleDrop(node, item, ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        if (!chainDrag.id) return;
+        var dragId = chainDrag.id;
+        var targetId = node ? node.id : "";
+        var place = chainDrag.overId === targetId && chainDrag.place
+            ? chainDrag.place
+            : chainCardPlace(item, ev);
+        chainEndDrag();
+        if (!dragId || !targetId || dragId === targetId) return;
+        if (state.chain.testingAll || state.chain.reordering) return;
+        chainMoveNode(dragId, targetId, place);
+    }
+
+    /** 本地把 dragId 移到 targetId 前 / 后（其余节点相对顺序不变），顺序有变化才提交保存。 */
+    function chainMoveNode(dragId, targetId, place) {
+        if (!dragId || !targetId || dragId === targetId) return;
+        if (state.chain.testingAll || state.chain.reordering) return;
+        var prevNodes = Array.isArray(state.chain.nodes) ? state.chain.nodes.slice() : [];
+        if (prevNodes.length < 2) return;
+        var moved = null;
+        var rest = [];
+        for (var i = 0; i < prevNodes.length; i += 1) {
+            var node = prevNodes[i];
+            if (!node || !node.id) continue;
+            if (node.id === dragId) moved = node;
+            else rest.push(node);
+        }
+        if (!moved) return;
+        var targetIndex = -1;
+        for (var j = 0; j < rest.length; j += 1) {
+            if (rest[j].id === targetId) {
+                targetIndex = j;
+                break;
+            }
+        }
+        if (targetIndex < 0) return;
+        rest.splice(place === "before" ? targetIndex : targetIndex + 1, 0, moved);
+        var unchanged = rest.length === prevNodes.length;
+        if (unchanged) {
+            for (var k = 0; k < rest.length; k += 1) {
+                if (!prevNodes[k] || rest[k].id !== prevNodes[k].id) {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+        if (unchanged) return;
+        chainCommitOrder(prevNodes, rest);
+    }
+
+    /**
+     * 乐观更新界面顺序并 PATCH /api/chain 保存完整 id 顺序；失败回滚旧顺序并提示。
+     * @param {object[]} prevNodes 拖拽前顺序
+     * @param {object[]} nextNodes 新顺序
+     * @returns {Promise<boolean>} 是否保存成功
+     */
+    async function chainCommitOrder(prevNodes, nextNodes) {
+        if (!state.chain.enabled) return false;
+        if (state.chain.testingAll || state.chain.reordering) return false;
+        state.chain.reordering = true;
+        state.chain.nodes = nextNodes;
+        renderChainList();
+        var order = [];
+        for (var i = 0; i < nextNodes.length; i += 1) order.push(nextNodes[i].id);
+        var r = null;
+        var errText = "";
+        try {
+            r = await api("/api/chain", { method: "PATCH", body: { order: order } });
+        } catch (e) {
+            errText = chainErrText(e);
+        }
+        state.chain.reordering = false;
+        if (!errText && r && r.ok && r.body && r.body.ok === true) {
+            renderChainList();
+            log("已保存链式节点顺序", "ok");
+            toast("节点顺序已保存", "ok");
+            return true;
+        }
+        if (!errText) errText = r && r.body && r.body.error ? r.body.error : errOf(r || { status: "?" });
+        state.chain.nodes = prevNodes;
+        renderChainList();
+        log("保存链式节点顺序失败：" + errText, "err");
+        toast("保存顺序失败：" + errText, "err");
+        return false;
+    }
+
     function buildChainItem(node) {
         var item = document.createElement("article");
         item.className = "chain-card";
         item.setAttribute("data-chain-id", node.id);
+        item.setAttribute("draggable", "true");
+        item.setAttribute("title", "拖拽调整排序");
+        item.appendChild(chainDragHandle());
 
         var tile = document.createElement("span");
         tile.className = "proto-tile";
@@ -2188,6 +2523,36 @@
         side.appendChild(btnDel);
 
         item.appendChild(side);
+
+        /* 拖拽排序：整卡可拖，按钮 / 链接 / 表单控件上按下时不触发拖拽 */
+        item.addEventListener("mousedown", function (ev) {
+            if (chainIsControlTarget(ev ? ev.target : null)) chainHoldControl = true;
+        });
+        item.addEventListener("dragstart", function (ev) {
+            if (!state.chain.enabled || state.chain.testingAll || state.chain.reordering) {
+                if (ev && ev.preventDefault) ev.preventDefault();
+                return;
+            }
+            if (chainHoldControl || chainIsControlTarget(ev ? ev.target : null)) {
+                chainHoldControl = false;
+                if (ev && ev.preventDefault) ev.preventDefault();
+                return;
+            }
+            chainBeginDrag(node, item, ev);
+        });
+        item.addEventListener("dragover", function (ev) {
+            chainHandleDragOver(node, item, ev);
+        });
+        item.addEventListener("dragleave", function (ev) {
+            chainHandleDragLeave(node, item, ev);
+        });
+        item.addEventListener("drop", function (ev) {
+            chainHandleDrop(node, item, ev);
+        });
+        item.addEventListener("dragend", function () {
+            chainEndDrag();
+        });
+
         state.chain.itemEls[node.id] = {
             root: item,
             status: status,
@@ -2218,7 +2583,7 @@
         updateChainSummary();
     }
 
-    /** 读取链式节点列表（仅 enabled 后调用）。 */
+    /** 读取链式节点列表（仅 enabled 后调用）。回填 5 分钟内有效的本地测试缓存，首次加载自动测试未缓存节点。 */
     async function loadChainList() {
         if (!state.chain.enabled) return;
         var r;
@@ -2247,17 +2612,70 @@
             }
         }
         state.chain.statuses = nextStatuses;
+
+        /* 缓存清理：已删除节点的缓存随加载丢弃，过期条目一并丢掉 */
+        var cacheMap = chainCacheReadAll();
+        var now = Date.now();
+        var cacheChanged = false;
+        for (var cid in cacheMap) {
+            if (!Object.prototype.hasOwnProperty.call(cacheMap, cid)) continue;
+            if (!alive[cid] || !chainCacheEntryStatus(cacheMap[cid], now)) {
+                delete cacheMap[cid];
+                cacheChanged = true;
+            }
+        }
+        if (cacheChanged) chainCacheSaveAll(cacheMap);
+
+        /* 回填缓存：本次会话已有结果（含测试中）的节点保留现状，其余用 5 分钟内有效缓存回填 */
+        var pending = [];
+        var cachedCount = 0;
+        for (var n = 0; n < state.chain.nodes.length; n += 1) {
+            var item = state.chain.nodes[n];
+            if (!item || !item.id) continue;
+            var cur = state.chain.statuses[item.id];
+            /* 本次会话已有状态（含测试中）的节点保留现状，不用缓存覆盖 */
+            if (cur) continue;
+            var cached = chainCacheEntryStatus(cacheMap[item.id], now);
+            if (cached) {
+                state.chain.statuses[item.id] = cached;
+                cachedCount += 1;
+                continue;
+            }
+            pending.push(item);
+        }
         renderChainList();
+
+        /* 首次访问自动测试：只在本次页面生命周期的首次加载触发一次（后续增删触发的加载不再自动测） */
+        if (!state.chain.autoTested) {
+            state.chain.autoTested = true;
+            if (pending.length > 0) {
+                log("首次访问：自动测试 " + pending.length + " 个链式节点"
+                    + (cachedCount > 0 ? "（" + cachedCount + " 个使用 5 分钟内缓存跳过）" : ""), "info");
+                runChainTestBatch(pending, { auto: true });
+            }
+        }
     }
 
-    /** 对单个已保存节点调用 /api/check 并更新状态；notify=true 时弹 toast。 */
-    async function testChainNode(node, notify) {
-        if (!node || !state.chain.enabled) return false;
-        state.chain.statuses[node.id] = { state: "testing", ms: 0, error: "" };
-        updateChainItem(node);
-        var ok = false;
+    /** 单次重试间隔（毫秒）；定时器不可用时立即继续。 */
+    function chainRetryDelay(ms) {
+        return new Promise(function (resolve) {
+            try {
+                window.setTimeout(resolve, ms);
+            } catch (e) {
+                resolve();
+            }
+        });
+    }
+
+    /**
+     * 调用一次 /api/check。
+     * 返回 {ok, retry, status}：网络异常 / 5xx / 业务失败（200 且 success:false）可重试；
+     * 请求体非法（400）与会话失效（401，api() 已触发跳转）属确定性失败，不再重试。
+     */
+    async function chainCheckOnce(node) {
+        var r = null;
         try {
-            var r = await api("/api/check", {
+            r = await api("/api/check", {
                 method: "POST",
                 body: {
                     protocol: node.protocol,
@@ -2267,49 +2685,98 @@
                     password: node.password || ""
                 }
             });
-            if (r.ok && r.body && r.body.success === true) {
-                state.chain.statuses[node.id] = {
+        } catch (e) {
+            return { ok: false, retry: true, status: { state: "fail", ms: 0, error: chainErrText(e) } };
+        }
+        if (r && r.ok && r.body && r.body.success === true) {
+            return {
+                ok: true,
+                retry: false,
+                status: {
                     state: "ok",
                     ms: Number(r.body.responseTime) || 0,
                     error: "",
                     ip: r.body.ip || "",
                     country: r.body.country || ""
-                };
+                }
+            };
+        }
+        var err = r && r.body && r.body.error ? r.body.error : errOf(r || { status: "?" });
+        var deterministic = !!(r && (r.status === 400 || r.status === 401));
+        return { ok: false, retry: !deterministic, status: { state: "fail", ms: 0, error: err } };
+    }
+
+    /**
+     * 对单个已保存节点做可用性测试：失败最多尝试 CHAIN_TEST_MAX_ATTEMPTS（3）次，
+     * 任一次成功即判可用，三次都失败才写入 fail（错误取最后一次失败原因）。
+     * 结果（ok / fail）写入 5 分钟 localStorage 缓存；notify=true 时弹 toast。
+     * @param {object} node 链式节点
+     * @param {boolean} notify 是否弹 toast
+     * @returns {Promise<boolean>} 是否可用
+     */
+    async function testChainNode(node, notify) {
+        if (!node || !state.chain.enabled) return false;
+        var attempt = 1;
+        var last = null;
+        var ok = false;
+        state.chain.statuses[node.id] = {
+            state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+        };
+        updateChainItem(node);
+        while (attempt <= CHAIN_TEST_MAX_ATTEMPTS) {
+            var outcome = await chainCheckOnce(node);
+            last = outcome;
+            if (outcome.ok) {
                 ok = true;
-            } else {
-                var err = r.body && r.body.error ? r.body.error : errOf(r);
-                state.chain.statuses[node.id] = { state: "fail", ms: 0, error: err };
+                break;
             }
-        } catch (e) {
-            state.chain.statuses[node.id] = { state: "fail", ms: 0, error: chainErrText(e) };
-        }
-        if (findChainNodeById(node.id)) {
+            if (!outcome.retry) break;
+            if (attempt >= CHAIN_TEST_MAX_ATTEMPTS) break;
+            if (!findChainNodeById(node.id)) return false;
+            attempt += 1;
+            /* 测试中状态带上重试次数，让用户感知正在重试（不写入缓存） */
+            state.chain.statuses[node.id] = {
+                state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+            };
             updateChainItem(node);
-            if (!state.chain.testingAll) updateChainSummary();
+            await chainRetryDelay(CHAIN_TEST_RETRY_DELAY);
+            if (!findChainNodeById(node.id)) return false;
         }
+        if (!findChainNodeById(node.id)) return false;
+        var finalStatus = ok && last && last.status
+            ? last.status
+            : { state: "fail", ms: 0, error: last && last.status && last.status.error ? last.status.error : "验证失败" };
+        state.chain.statuses[node.id] = finalStatus;
+        chainCacheStoreResult(node.id, finalStatus);
+        updateChainItem(node);
+        if (!state.chain.testingAll) updateChainSummary();
         if (notify) toast(ok ? "「" + node.name + "」可用" : "「" + node.name + "」不可用", ok ? "ok" : "err");
         return ok;
     }
 
-    /** 一键测试全部已添加节点（并发 ≤ 4）。 */
-    async function testAllChainNodes() {
+    /**
+     * 批量测试节点（并发 ≤ CHAIN_TEST_ALL_WORKERS）；auto=true 为首次加载自动测试：
+     * 不弹打扰式 toast，仅在运行日志里记录完成结果。
+     * @param {object[]} nodes 待测试节点
+     * @param {{auto?: boolean}} [opts]
+     */
+    async function runChainTestBatch(nodes, opts) {
+        var options = opts || {};
+        var auto = !!options.auto;
         if (!state.chain.enabled || state.chain.testingAll) return;
-        var nodes = state.chain.nodes.slice();
-        if (!nodes.length) {
-            toast("还没有可测试的链式节点", "info");
-            return;
-        }
+        var list = Array.isArray(nodes) ? nodes.slice() : [];
+        if (!list.length) return;
         state.chain.testingAll = true;
         if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = true;
-        for (var j = 0; j < nodes.length; j += 1) updateChainItem(nodes[j]);
+        for (var j = 0; j < list.length; j += 1) updateChainItem(list[j]);
         var index = 0;
         var done = 0;
         var okCount = 0;
-        var total = nodes.length;
+        var total = list.length;
         var workers = [];
         async function worker() {
-            while (index < nodes.length) {
-                var node = nodes[index];
+            while (index < list.length) {
+                var node = list[index];
                 index += 1;
                 var ok = await testChainNode(node, false);
                 done += 1;
@@ -2321,14 +2788,32 @@
             var workerCount = Math.min(CHAIN_TEST_ALL_WORKERS, total);
             for (var w = 0; w < workerCount; w += 1) workers.push(worker());
             await Promise.all(workers);
+        } catch (e) {
+            log("批量测试链式节点异常：" + chainErrText(e), "err");
         } finally {
             state.chain.testingAll = false;
             if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = false;
             renderChainList();
-            updateChainSummary("可用 " + okCount + "/" + total);
+            if (auto) updateChainSummary();
+            else updateChainSummary("可用 " + okCount + "/" + total);
         }
-        log("链式节点一键测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
-        toast("测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
+        log("链式节点" + (auto ? "自动" : "全部") + "测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
+        if (!auto) toast("测试完成：可用 " + okCount + "/" + total, okCount > 0 ? "ok" : "err");
+    }
+
+    /** 全部测试：忽略缓存强制重测全部已添加节点（并发 ≤ 4）。 */
+    async function testAllChainNodes() {
+        if (!state.chain.enabled) return;
+        if (state.chain.testingAll) {
+            toast("正在测试中，请稍候", "info");
+            return;
+        }
+        var nodes = state.chain.nodes.slice();
+        if (!nodes.length) {
+            toast("还没有可测试的链式节点", "info");
+            return;
+        }
+        await runChainTestBatch(nodes, { auto: false });
     }
 
     async function deleteChainNode(node) {
@@ -2363,6 +2848,7 @@
             return;
         }
         delete state.chain.statuses[node.id];
+        chainCacheDrop(node.id);
         log("已删除链式节点「" + node.name + "」", "ok");
         toast("已删除「" + node.name + "」", "ok");
         await loadChainList();
@@ -3640,6 +4126,17 @@
             chainEl.cmOnlyUsable.addEventListener("change", function () {
                 state.chain.cmOnlyUsable = !!chainEl.cmOnlyUsable.checked;
                 renderCmList();
+            });
+        }
+
+        if (!chainDragDocBound) {
+            chainDragDocBound = true;
+            /* 鼠标抬手 / 拖拽结束后解除「按下位置在控件上」的起拖禁用 */
+            document.addEventListener("mouseup", function () {
+                chainHoldControl = false;
+            });
+            document.addEventListener("dragend", function () {
+                chainHoldControl = false;
             });
         }
 

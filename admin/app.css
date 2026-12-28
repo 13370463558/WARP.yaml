@@ -3206,7 +3206,7 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
 }
 
 /* 与 .danger-zone .btn / .cred-actions .btn 同一套关键操作按钮规格；
-   同组的「一键测试」也走这条规则，两个按钮等宽同高 */
+   同组的「全部测试」也走这条规则，两个按钮等宽同高 */
 .chain-head-actions .btn {
     min-height: 42px;
     min-width: 120px;
@@ -3288,6 +3288,50 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
 
 .chain-card:hover {
     border-color: var(--line-strong);
+}
+
+/* 拖拽排序：整卡可拖（在按钮 / 链接上按下不会起拖，见 app.js buildChainItem）；
+   左侧手柄 + 拖拽中样式 + 插入位置指示（用 box-shadow 避免改变卡片高度） */
+.chain-card[draggable="true"] {
+    cursor: grab;
+}
+
+.chain-card.is-dragging {
+    opacity: 0.45;
+    border-color: var(--line-strong);
+    cursor: grabbing;
+}
+
+.chain-card.is-drop-before {
+    box-shadow: 0 -3px 0 0 var(--accent);
+}
+
+.chain-card.is-drop-after {
+    box-shadow: 0 3px 0 0 var(--accent);
+}
+
+.chain-drag {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 32px;
+    margin-right: -4px;
+    color: var(--faint);
+    cursor: grab;
+    transition: color 0.15s ease;
+}
+
+.chain-drag svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+    fill: currentColor;
+}
+
+.chain-card:hover .chain-drag {
+    color: var(--muted);
 }
 
 .proto-tile {

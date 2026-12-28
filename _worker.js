@@ -1356,7 +1356,7 @@ const MIHOMO_TEMPLATE = `
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
 #                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
-#                   链式节点按 KV 中的添加顺序排在 VPN Gate 节点之前；
+#                   链式节点按 KV 数组顺序（默认添加顺序，可在管理面板拖拽调整）排在 VPN Gate 节点之前；
 #                   VPN Gate 成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
 #                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
 #                   排序只作用于 VPN Gate 部分，proxies: 里的节点定义顺序不变。
@@ -2611,12 +2611,12 @@ function compareVpnGateNames(a, b) {
  * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
  * `["🚀 节点选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
- * 其后依次是链式落地节点名（保持传入顺序 = KV 中的添加顺序，不排序）与 VPN Gate 落地节点名
+ * 其后依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）与 VPN Gate 落地节点名
  * （先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
  * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；重复名只保留第一个；
  * 不修改传入数组。所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
  * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
- * @param {string[]} [chainNames] 链式落地节点名列表（按添加顺序传入，保持原顺序）
+ * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
 function renderLandingProxies(vpnGateNames, chainNames = []) {
@@ -2677,7 +2677,7 @@ function normalizeProxyBlock(block) {
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        chainProxies: 链式落地节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                      省略/空串时删除占位行；
- *        chainNames: 链式落地节点名列表（按添加顺序），注入 __LANDING_PROXIES__；
+ *        chainNames: 链式落地节点名列表（按当前节点顺序），注入 __LANDING_PROXIES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
  *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__；
@@ -2753,7 +2753,7 @@ function renderMihomoConfig(template, {
  *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
- * @param {object[]} [chainNodes] 链式落地节点数组（按添加顺序传入，直接决定 proxies 与
+ * @param {object[]} [chainNodes] 链式落地节点数组（按当前节点顺序传入，直接决定 proxies 与
  *        「🏠 落地选择」里的相对顺序）；省略/空数组时输出与改动前保持等价
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
@@ -4679,7 +4679,8 @@ async function handleStats(env, method = "GET", ua = "") {
  *   - 同一 protocol + host + port + username 的代理只允许添加一次；
  *   - 添加前必须通过代理可用性验证（经代理 CONNECT www.iplocate.io:443 后查询出口信息）。
  * 订阅渲染：YAML 分支里渲染为 mihomo socks5 / http 节点（https => http + tls + skip-cert-verify），
- *   均带 dialer-proxy: "🚀 节点选择"；按添加顺序排在 VPN Gate 节点之前进入「🏠 落地选择」分组。
+ *   均带 dialer-proxy: "🚀 节点选择"；按 KV 数组顺序（默认添加顺序，PATCH /api/chain 可重排）排在
+ *   VPN Gate 节点之前进入「🏠 落地选择」分组。
  *   小火箭订阅不含链式节点。
  * ========================================================================== */
 
@@ -5002,7 +5003,7 @@ function newChainNodeId() {
  * 直读链式节点列表（KV chain:nodes:v1，不走内存缓存）。
  * KV 缺失 / JSON 损坏 / 读失败 / 非数组一律返回 []；数组内非法节点逐条丢弃。
  * @param {object} env Worker 环境
- * @returns {Promise<object[]>} 链式节点数组（保持添加顺序）
+ * @returns {Promise<object[]>} 链式节点数组（KV 数组顺序，默认添加顺序，可由 PATCH /api/chain 重排）
  */
 async function readChainNodes(env) {
     if (!env || !env.KV) return [];
@@ -5030,7 +5031,7 @@ async function readChainNodes(env) {
 
 /**
  * 写路径专用：读取链式节点列表并严格区分「KV 读失败 / 数据损坏」与「空列表」。
- * 只读路径（GET /api/chain、/sub 渲染）继续用容错的 readChainNodes；写路径（添加 / 删除）
+ * 只读路径（GET /api/chain、/sub 渲染）继续用容错的 readChainNodes；写路径（添加 / 删除 / 重排）
  * 绝不能把读失败或损坏的 KV 当成空数组回写，否则会覆盖 / 清空存量节点。
  * 规则：键不存在 → {ok:true, nodes:[]}；KV.get 抛错 → {ok:false}；JSON 非法 / 非数组 → {ok:false}。
  * 数组内非法节点逐条丢弃（与只读路径一致）。
@@ -5869,6 +5870,74 @@ async function handleChainDelete(env, url) {
         const saved = await writeChainNodes(env, nodes);
         if (!saved) return json({ ok: false, error: "写入 KV 失败" }, 500);
         return json({ ok: true });
+    });
+}
+
+/**
+ * PATCH /api/chain：按 `{order: [id, ...]}` 重排全部链式落地节点（写回 KV 数组顺序，
+ * 订阅 YAML 直接按该顺序渲染 proxies 与「🏠 落地选择」）。
+ * 校验：请求体必须是 JSON；`order` 必须是非空字符串数组、无重复，且与当前 KV 中的
+ * 全部节点 id 集合完全一致（缺失 / 多余 / 未知 id 一律 409 `ORDER_MISMATCH`，不写 KV）。
+ * 写路径同样走 isolate 互斥队列 + 写路径读取：KV 读失败或已有数据损坏返回 500 且不覆盖存量。
+ * 空列表时只接受 `order: []`（返回 ok 但不写脏数据）。
+ * @param {object} env Worker 环境
+ * @param {Request} request 原始请求
+ * @returns {Promise<Response>}
+ */
+async function handleChainReorder(env, request) {
+    let payload;
+    try {
+        payload = await request.json();
+    } catch {
+        return json({ ok: false, code: "INVALID_ORDER", error: "请求体必须是 JSON" }, 400);
+    }
+    if (!payload || typeof payload !== "object" || !Array.isArray(payload.order)) {
+        return json({ ok: false, code: "INVALID_ORDER", error: "order 必须是节点 id 数组" }, 400);
+    }
+    const order = payload.order;
+    for (const rawId of order) {
+        if (typeof rawId !== "string" || rawId.trim() === "") {
+            return json({ ok: false, code: "INVALID_ORDER", error: "order 只能包含非空的节点 id 字符串" }, 400);
+        }
+    }
+    return await withChainLock(async () => {
+        const loaded = await loadChainNodesForWrite(env);
+        if (!loaded.ok) return json({ ok: false, error: loaded.error || "读取链式节点失败" }, 500);
+        const nodes = loaded.nodes;
+        const byId = new Map();
+        for (const node of nodes) {
+            if (byId.has(node.id)) {
+                // KV 里出现重复 id（脏数据）：拒绝重排，避免丢掉其中一条或覆盖存量
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "链式节点数据存在重复 id，已拒绝重排" }, 500);
+            }
+            byId.set(node.id, node);
+        }
+        if (order.length !== nodes.length) {
+            return json({
+                ok: false,
+                code: "ORDER_MISMATCH",
+                error: `order 必须包含当前全部链式节点 id（期望 ${nodes.length} 个，实际 ${order.length} 个）`,
+            }, 409);
+        }
+        const seen = new Set();
+        const next = [];
+        for (const id of order) {
+            if (seen.has(id)) {
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "order 中存在重复 id" }, 409);
+            }
+            const node = byId.get(id);
+            if (!node) {
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "order 包含未知的节点 id" }, 409);
+            }
+            seen.add(id);
+            next.push(node);
+        }
+        if (next.length !== nodes.length) {
+            return json({ ok: false, code: "ORDER_MISMATCH", error: "order 与现有节点集合不一致" }, 409);
+        }
+        const saved = await writeChainNodes(env, next);
+        if (!saved) return json({ ok: false, error: "写入 KV 失败" }, 500);
+        return json({ ok: true, nodes: next }, 200);
     });
 }
 
@@ -7155,8 +7224,9 @@ export default {
                 if (pathname === "/api/chain") {
                     if (method === "GET") return await handleChainList(env);
                     if (method === "POST") return await handleChainAdd(env, request);
+                    if (method === "PATCH") return await handleChainReorder(env, request);
                     if (method === "DELETE") return await handleChainDelete(env, url);
-                    return json({ ok: false, error: "请用 GET / POST / DELETE" }, 405);
+                    return json({ ok: false, error: "请用 GET / POST / PATCH / DELETE" }, 405);
                 }
                 return json({ ok: false, error: "未知接口" }, 404);
             }
