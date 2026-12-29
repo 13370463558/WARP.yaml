@@ -51,7 +51,7 @@ const Version = '1.0', Build = '2026-12-29 04:05:00';
 /* ------------------------------ 1. 常量 ------------------------------ */
 
 const DEFAULT_RAW_BASE =
-    "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
+    "https://raw.githubusercontent.com/13370463558/WARP.yaml/refs/heads/main/admin";
 
 // 本地兜底注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
 // 在线列表拉取成功且校验通过时优先使用在线入口；拉取失败 / 超时 / 校验不通过时回退到这里。
@@ -4536,7 +4536,7 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
             <span class="brand-word">WARP<em>.yaml</em></span>
         </a>
         <div class="top-actions">
-            <a class="icon-link" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer" aria-label="项目源码（GitHub，新窗口打开）" title="项目源码（GitHub）">
+            <a class="icon-link" href="https://github.com/13370463558/WARP.yaml" target="_blank" rel="noopener noreferrer" aria-label="项目源码（GitHub，新窗口打开）" title="项目源码（GitHub）">
                 <svg class="icon icon-fill" aria-hidden="true"><use href="#i-github"></use></svg>
             </a>
             <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换到夜间模式" title="切换到夜间模式">
@@ -4586,7 +4586,7 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
                 <a class="foot-tg" href="https://t.me/CMLiussss" target="_blank" rel="noopener noreferrer" aria-label="CM 技术交流群" title="CM 技术交流群">
                     <svg class="icon icon-fill" aria-hidden="true"><use href="#i-telegram"></use></svg>
                 </a>
-                <a class="foot-version" id="foot-version" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer" title="GitHub 项目地址">
+                <a class="foot-version" id="foot-version" href="https://github.com/13370463558/WARP.yaml" target="_blank" rel="noopener noreferrer" title="GitHub 项目地址">
                     <svg class="icon" aria-hidden="true"><use href="#i-version"></use></svg>
                     <span class="foot-version-text" id="foot-version-text">v1.0.0</span>
                 </a>
