@@ -135,6 +135,7 @@
         btnCopySub: $("btn-copy-sub"),
         btnImportClash: $("btn-import-clash"),
         btnImportShadowrocket: $("btn-import-shadowrocket"),
+        btnImportV2ray: $("btn-import-v2ray"),
         btnResetSub: $("btn-reset-sub"),
         qrFrame: $("qr-frame"),
         subQrBox: $("sub-qr-box"),
@@ -1046,6 +1047,7 @@
         el.btnCopySub.disabled = !subReady;
         el.btnImportClash.disabled = !subReady;
         el.btnImportShadowrocket.disabled = !subReady;
+        el.btnImportV2ray.disabled = !subReady;
         el.btnResetSub.disabled = state.running || !subReady;
 
         /* 初始化入口（位于 WARP 凭证面板底部） */
@@ -1788,6 +1790,18 @@
         // 走 shadowrocket://add/sub:// 唤起小火箭添加订阅（同一订阅地址，服务端按 UA 返回小火箭格式）
         window.location.href = "shadowrocket://add/sub://" + window.btoa(state.subUrl);
         log("正在唤起小火箭（Shadowrocket）导入订阅", "info");
+    }
+
+    function importV2ray() {
+        if (!allReady() || !state.subUrl) {
+            toast("订阅链接尚未就绪，请先完成初始化", "info");
+            return;
+        }
+        // 走 v2rayng://install-sub?url= 唤起 v2rayNG 添加订阅；显式带 format=v2ray，
+        // 不依赖客户端 UA 是否被改写，服务端据此返回 wireguard:// / masque:// 订阅。
+        var subUrl = state.subUrl + (state.subUrl.indexOf("?") >= 0 ? "&" : "?") + "format=v2ray";
+        window.location.href = "v2rayng://install-sub?url=" + encodeURIComponent(subUrl);
+        log("正在唤起 v2rayNG 导入订阅（v2ray 格式）", "info");
     }
 
     async function resetSub() {
@@ -2773,6 +2787,7 @@
         el.btnCopySub.addEventListener("click", runSafely(copySub));
         el.btnImportClash.addEventListener("click", runSafely(importClash));
         el.btnImportShadowrocket.addEventListener("click", runSafely(importShadowrocket));
+        el.btnImportV2ray.addEventListener("click", runSafely(importV2ray));
         el.btnCopyLogs.addEventListener("click", runSafely(copyLogs));
         el.btnClearLogs.addEventListener("click", runSafely(clearLogs));
 

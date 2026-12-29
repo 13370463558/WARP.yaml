@@ -1,3 +1,14 @@
+## [1.0.20261229040500] - 2026-12-29 04:05:00
+
+### ADD
+
+- 新增 **v2ray 订阅（v2rayNG / v2rayN）**：`/sub` 支持返回 `wireguard://` / `masque://` 分享链接的 Base64 订阅，
+  与 mihomo / Shadowrocket 共用同一套节点（顺序、数量、命名一致）。订阅地址按客户端 UA 自动分流
+  （含 `v2rayng` / `v2rayn` 时返回 v2ray 格式），也可显式 `&format=v2ray`（另有 `format=mihomo|shadowrocket`）指定。
+  管理面板「订阅分发」新增「导入 v2rayNG」按钮（`v2rayng://install-sub?url=...`）。
+  注：v2rayNG 的 WireGuard 出站为纯 WireGuard，不支持 AmneziaWG 混淆参数，故 AmneziaWG 节点在 v2ray 订阅中
+  按等价纯 WireGuard 输出（连同一 WARP 端点，仅无 DPI 混淆）；MASQUE 节点（H2 / H3）不受影响。
+
 ## [1.0.20261229034223] - 2026-12-29 03:42:23
 
 ### Debug

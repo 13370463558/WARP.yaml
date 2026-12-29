@@ -1,6 +1,6 @@
 # 🛰️ Warp.yaml · 一键部署你自己的 WARP 订阅
 
-把 Cloudflare WARP 变成一条能直接粘进 **Mihomo / Clash Meta** 的订阅链接。
+把 Cloudflare WARP 变成一条能直接粘进 **Mihomo / Clash Meta**、**Shadowrocket（小火箭）** 与 **v2rayNG / v2rayN** 的订阅链接。
 
 ![登录页面](./img/1.png)
 ![后台页面](./img/2.png)
@@ -85,6 +85,11 @@
 - **右侧二维码**：手机扫一下直接导入
 - **导入 Clash**：尝试用 `clash://install-config?...` 唤起本机 Clash 客户端
 - **导入小火箭**：尝试用 `shadowrocket://add/sub://...` 唤起 Shadowrocket（小火箭）添加订阅
+- **导入 v2rayNG**：尝试用 `v2rayng://install-sub?url=...` 唤起 v2rayNG 添加订阅
+
+> 同一个订阅地址会按**客户端 UA** 自动返回对应格式：小火箭 UA 返回小火箭订阅、`v2rayNG` / `v2rayN` UA
+> 返回 v2ray 订阅、其余返回 mihomo YAML。也可在链接后显式追加 `&format=mihomo|shadowrocket|v2ray`
+> 手动指定（例如 `?token=...&format=v2ray`），便于浏览器预览或在 UA 被改写时强制格式。
 
 ### 4. 可选：换成住宅 IP 出口（🏠 落地选择）
 
@@ -186,6 +191,22 @@ H2 与 H3 的可用 IP / 端口只有小部分重合，因此两者分别配置�
 
 WARP 系合计 **102 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443`；配置缺失或端口非法时自动回退缺省值。
 节点名冲突时会追加 `-2` / `-3`（mihomo 不允许重名节点）。
+
+#### 三种订阅格式
+
+同一个订阅地址按请求**客户端 UA**（或显式 `&format=`）返回三种之一，节点顺序 / 数量 / 命名完全一致：
+
+| 格式 | 触发方式 | 正文 |
+| --- | --- | --- |
+| mihomo YAML | 默认（其它 UA） | `application/x-yaml`，含 VPN Gate 落地节点与本机链式落地 |
+| Shadowrocket（小火箭） | UA 含 `shadowrocket` 或 `&format=shadowrocket` | `wg://` / `masque://` 链接的 Base64 |
+| v2ray（v2rayNG / v2rayN） | UA 含 `v2rayng` / `v2rayn` 或 `&format=v2ray` | `wireguard://` / `masque://` 链接的 Base64 |
+
+> v2ray 格式对齐 v2rayNG / v2rayN（内置 Xray）的分享链接规范。**注意**：v2rayNG 的 WireGuard 出站是纯 WireGuard，
+> 不支持 AmneziaWG 混淆参数（`jc/jmin/jmax/s1/s2/h1..h4/i1`），因此 AmneziaWG 节点在 v2ray 订阅里按等价纯
+> WireGuard 输出——连同一个 Cloudflare WARP 端点（这些端点本身就是标准 WG 端点），只是没有 DPI 混淆；
+> MASQUE 节点（H2 / H3）不受影响，SNI 取 Xray 官方 WARP 示例的 `consumer-masque.cloudflareclient.com`。
+> 小火箭 / v2ray 两种格式都**不含** VPN Gate 落地节点。
 
 > **端口核对**：H2 与 H3 的端口号集合相同，都是 `443, 500, 1701, 4500, 4443, 8443, 8095`（Cloudflare 官方防火墙文档：
 > 默认 UDP 443，回落 UDP 500 / 1701 / 4500 / 4443 / 8443 / 8095 与 TCP 443）。差异在传输层与地址池/SNI

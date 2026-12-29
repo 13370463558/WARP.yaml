@@ -1,4 +1,4 @@
-const Version = '1.0', Build = '2026-12-29 03:42:23';
+const Version = '1.0', Build = '2026-12-29 04:05:00';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -37,9 +37,11 @@ const Version = '1.0', Build = '2026-12-29 03:42:23';
  *   GET  /api/chain           列出全部链式落地节点
  *   POST /api/chain           添加链式落地节点（携带有效 verifyToken 免重复验证，否则一律由后端重新验证后写入 KV）
  *   DELETE /api/chain?id=...  删除指定 id 的链式落地节点
- *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
- *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
- *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
+ *   GET  /sub?token=...       订阅配置（格式分流：显式 ?format=mihomo|shadowrocket|v2ray 优先，
+ *                             否则按 UA 自动识别——含 shadowrocket 返回小火箭订阅、含 v2rayng/v2rayn
+ *                             返回 v2ray 订阅、其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，
+ *                             见第 8.2 节；来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），
+ *                             否则保持 IPv4 输出不变）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
  *                             输出 JSON `{"ok":true,"AmneziaWG":n,"MASQUE_H2":n,"MASQUE_H3":n,"total":n}`（详见 handleStats）
  *   GET  /admin               301 -> /admin/
@@ -3080,6 +3082,129 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
 }
 
 /* ---------------------------------------------------------------------------
+ * 8.1b v2ray（v2rayNG / v2rayN）订阅：wireguard:// / masque:// 分享链接
+ *
+ * 目标客户端：v2rayNG >= 2.4 / v2rayN >= 7.25.6（内置 Xray >= v26.11.9）。订阅正文 =
+ * 每行一条分享链接（wireguard:// / masque://），整体做标准 Base64，与 v2rayNG 的
+ * SubscriptionUpdater 解 Base64 后逐行按 scheme 解析的机制一致。
+ *   - AmneziaWG 节点 → `wireguard://`：**v2rayNG 的 WireGuard 出站是纯 WireGuard，不支持
+ *     AmneziaWG 混淆参数**（jc/jmin/jmax/s1/s2/h1..h4/i1 无对应字段），因此这里输出等价的标准
+ *     WireGuard 配置——连接同一个 Cloudflare WARP 端点（162.159.192.x 等本就是标准 WG 端点），
+ *     仅缺少 DPI 混淆。MASQUE 节点不受此限制，H2 / H3 均可完整保留。
+ *   - MASQUE 节点 → `masque://`：H2 用 alpn=h2，H3（quic）用 alpn=h3；SNI 取 Xray 官方 WARP
+ *     MASQUE 示例的 serverName（consumer-masque.cloudflareclient.com），host/path 留空
+ *     （warp 模式下 Xray 默认 cloudflareaccess.com）。
+ *   - 节点顺序 / 数量 / 命名与 mihomo、小火箭完全一致（同一套 expandEndpoints + uniqueNodeName）。
+ *
+ * 字段严格对齐 2dust/v2rayNG 的 WireguardFmt / MasqueFmt（见其 fmt/*.kt 源码）：
+ *   wireguard://<私钥>@host:port/?publickey=&address=&mtu=&dns=&reserved=#名称
+ *   masque://<私钥 base64 DER>@host:port/?publickey=&address=&dns=&alpn=&sni=#名称
+ * ------------------------------------------------------------------------- */
+
+/** v2ray/Xray 连 Cloudflare WARP MASQUE 的 TLS serverName（取自 Xray-core 官方 WARP 示例）。 */
+const V2RAY_MASQUE_SNI = "consumer-masque.cloudflareclient.com";
+
+/** 把地址规整成带 /32 掩码的 IPv4（非 IPv4 形态原样按裸地址补 /32；缺省回退 172.16.0.2）。 */
+function v2rayIpv4Cidr(ip) {
+    const raw = String(ip === null || ip === undefined ? "" : ip).split("/")[0].trim();
+    return (raw || "172.16.0.2") + "/32";
+}
+
+/**
+ * 生成一条 AmneziaWG 的 v2ray 分享链接（wireguard://）。
+ * 注意：v2rayNG 的 WireGuard 出站不支持 AmneziaWG 混淆参数，故按纯 WireGuard 输出。
+ * @param {object} dev AmneziaWG 设备记录（需含 privateKey）
+ * @param {{ip: string, port: number}} endpoint 已解析端点
+ * @param {string} name 节点名
+ * @returns {string} wireguard:// 链接
+ * @throws {Error} 私钥非法时（与 YAML / 小火箭路径一致）
+ */
+function v2rayWgLink(dev, endpoint, name) {
+    assertWgPrivateKey(dev.privateKey);
+    const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+    const target = parseEndpoint(endpoint, fallback.port, fallback);
+    const query = [
+        `publickey=${encodeURIComponent(dev.serverPublicKey || WG_SERVER_PUBLIC_KEY)}`,
+        `address=${encodeURIComponent("172.16.0.2/32")}`,
+        `mtu=${encodeURIComponent(String(CFG.mtu))}`,
+        `dns=${encodeURIComponent(CFG.dns.join(","))}`,
+        `reserved=${encodeURIComponent(wgReserved(dev).join(","))}`,
+    ];
+    const user = encodeURIComponent(dev.privateKey);
+    return `wireguard://${user}@${srHostPort(target)}/?${query.join("&")}#${encodeURIComponent(String(name))}`;
+}
+
+/**
+ * 生成一条 MASQUE 的 v2ray 分享链接（masque://）。
+ * @param {object} dev MASQUE 设备记录（需含 publicKey）
+ * @param {{ip: string, port: number}} endpoint 已解析端点
+ * @param {string} name 节点名
+ * @param {"h2"|"quic"} network 传输网络：h2 → alpn=h2；quic（H3）→ alpn=h3
+ * @returns {string} masque:// 链接
+ * @throws {Error} 设备缺少边缘公钥时（与 masqueNode 同一道校验）
+ */
+function v2rayMasqueLink(dev, endpoint, name, network) {
+    if (!dev || !dev.publicKey) throw new Error("MASQUE 设备缺少边缘公钥，无法 pinning");
+    const protocol = network === "h2" ? PROTOCOL_H2 : PROTOCOL_H3;
+    const fallback = defaultEndpoint(protocol, dev);
+    const target = parseEndpoint(endpoint, fallback.port, fallback);
+    const v4 = v2rayIpv4Cidr(dev.addressV4);
+    const v6 = String(dev.addressV6 || "").split("/")[0].trim();
+    const address = v6 ? `${v4},${v6}/128` : v4;
+    const query = [
+        `publickey=${encodeURIComponent(pemToB64Der(dev.publicKey))}`,
+        `address=${encodeURIComponent(address)}`,
+        `dns=${encodeURIComponent(CFG.dns.join(","))}`,
+        `alpn=${network === "h2" ? "h2" : "h3"}`,
+        `sni=${encodeURIComponent(V2RAY_MASQUE_SNI)}`,
+    ];
+    const user = encodeURIComponent(pemToB64Der(dev.privateKey));
+    return `masque://${user}@${srHostPort(target)}/?${query.join("&")}#${encodeURIComponent(String(name))}`;
+}
+
+/**
+ * 生成全部节点的 v2ray 分享链接（wireguard:// / masque://）。
+ * 节点顺序 / 数量 / 命名与 mihomo、小火箭一致：按 PROTOCOL_ORDER 逐协议 expandEndpoints，
+ * 名称 `${protocol}-${index+1}` 经 uniqueNodeName 去重。
+ * @param {object} wg AmneziaWG 设备记录
+ * @param {object} masque MASQUE 设备记录
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
+ * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @returns {string[]} 链接数组，顺序与 mihomo / 小火箭订阅里的节点顺序一致
+ */
+function 生成V2ray链接(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+    const used = new Set();
+    const links = [];
+    for (const protocol of PROTOCOL_ORDER) {
+        expandEndpoints(protocol, masque, endpoints, includeIpv6).forEach((endpoint, index) => {
+            const name = uniqueNodeName(used, `${protocol}-${index + 1}`);
+            if (protocol === PROTOCOL_AWG) {
+                links.push(v2rayWgLink(wg, endpoint, name));
+            } else {
+                links.push(v2rayMasqueLink(
+                    masque, endpoint, name, protocol === PROTOCOL_H2 ? "h2" : "quic"));
+            }
+        });
+    }
+    return links;
+}
+
+/**
+ * 生成 v2ray 标准订阅正文：每条分享链接一行，整体做标准 Base64（非 URL-safe）。
+ * 与 YAML / 小火箭路径同理，端点 CIDR 取址每次请求各自随机，正文不逐字节可复算（无时间戳字段）。
+ * @param {object} wg AmneziaWG 设备记录
+ * @param {object} masque MASQUE 设备记录
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
+ * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @returns {string} Base64 订阅正文（UTF-8 安全）
+ */
+function 生成V2ray订阅(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+    const links = 生成V2ray链接(wg, masque, endpoints, includeIpv6);
+    if (!links.length) throw new Error("v2ray subscription is empty");
+    return b64(te.encode(links.join("\n")));
+}
+
+/* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
  * 数据来源：VPN Gate 公共 API（CSV，第 14 列 = 整份 .ovpn 的 base64）。
@@ -4678,6 +4803,18 @@ function isShadowrocketUa(ua) {
 }
 
 /**
+ * 按请求 UA 判断是否为 v2rayNG / v2rayN 客户端。
+ * 判定规则：UA 全小写后包含 "v2rayng" 或 "v2rayn"（两客户端默认 UA 形如 `v2rayNG/1.x.x`）。
+ * 命中时 /sub 返回 v2ray 分享链接（wireguard:// / masque://）的 Base64 订阅。
+ * @param {string} ua 请求 User-Agent 原文（可为空串）
+ * @returns {boolean} true 表示应返回 v2ray 订阅正文
+ */
+function isV2rayNgUa(ua) {
+    const s = String(ua === null || ua === undefined ? "" : ua).toLowerCase();
+    return s.includes("v2rayng") || s.includes("v2rayn");
+}
+
+/**
  * 取访问者来源 IP（用于判断订阅请求是否来自 IPv6）。
  * 优先 Cloudflare 的 `CF-Connecting-IP`；本地/测试环境可回退 `X-Forwarded-For` 首项或 `X-Real-IP`。
  * @param {Request} request 访问请求
@@ -4717,15 +4854,30 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
-    const shadowrocket = isShadowrocketUa(ua);
+    // 订阅格式分流：显式 ?format=（或 ?target=）优先，其次按 UA 自动识别，最后回退 mihomo YAML。
+    //   format=mihomo|clash|yaml            → mihomo YAML
+    //   format=shadowrocket|sr              → 小火箭（wg:// / masque://）
+    //   format=v2ray|v2rayng|v2rayn         → v2ray（wireguard:// / masque://）
+    const fmt = (url.searchParams.get("format") || url.searchParams.get("target") || "").trim().toLowerCase();
+    let target;
+    if (fmt === "shadowrocket" || fmt === "sr") target = "shadowrocket";
+    else if (fmt === "v2ray" || fmt === "v2rayng" || fmt === "v2rayn") target = "v2ray";
+    else if (fmt === "mihomo" || fmt === "clash" || fmt === "yaml") target = "mihomo";
+    else if (isShadowrocketUa(ua)) target = "shadowrocket";
+    else if (isV2rayNgUa(ua)) target = "v2ray";
+    else target = "mihomo";
+
     let body = "";
     try {
-        if (shadowrocket) {
+        if (target === "shadowrocket") {
             // 小火箭订阅不含落地节点：不请求 VPN Gate、也不读 / 不写 vpngate:pool:v2，
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
+        } else if (target === "v2ray") {
+            // v2ray 订阅同样不含 VPN Gate 落地节点，只实时拉 admin/ips.json 决定节点端点
+            const endpoints = await resolveEndpoints(env, ua);
+            body = 生成V2ray订阅(wg, masque, endpoints, includeIpv6);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、在线端点配置与
             // 链式落地节点（直读 KV）。三者都永不抛错：落地节点为空时「🏠 落地选择」只剩
@@ -4742,7 +4894,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
     }
-    if (shadowrocket) {
+    if (target === "shadowrocket" || target === "v2ray") {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
     }
     return new Response(body, {
@@ -7526,6 +7678,9 @@ export {
     // Shadowrocket（小火箭）订阅：供自检 / 测试复用，与 /sub 的 UA 分流共用同一份实现
     生成Shadowrocket订阅,
     生成Shadowrocket链接,
+    // v2ray（v2rayNG / v2rayN）订阅：供自检 / 测试复用，与 /sub 的格式分流共用同一份实现
+    生成V2ray订阅,
+    生成V2ray链接,
     // 节点生成与端点解析：供自检脚本直接验证 IP / 端口导入能力
     GetAmneziaWG,
     GetMASQUEH3,
